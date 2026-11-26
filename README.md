@@ -54,7 +54,7 @@ The server is configured via environment variables or CLI flags. CLI flags take 
 
 | Environment variable | CLI flag | Required | Default | Description |
 |---|---|---|---|---|
-| `GRAYLOG_URL` | `--url` | stdio: yes; http: no | - | Graylog base URL (http mode: can be passed per-request via `X-Graylog-URL` header instead) |
+| `GRAYLOG_URL` | `--url` | stdio: yes; http: no | - | Graylog base URL (http mode: if set, the URL is pinned and `X-Graylog-URL` is rejected; if unset, every request must send `X-Graylog-URL`) |
 | `GRAYLOG_USERNAME` | `--username` | If no token | - | Username for Basic Auth |
 | `GRAYLOG_PASSWORD` | `--password` | If no token | - | Password for Basic Auth |
 | `GRAYLOG_TOKEN` | `--token` | If no credentials | - | API access token |
@@ -82,7 +82,46 @@ The binary is spawned as a subprocess by the MCP client. Credentials are configu
 
 The server listens for HTTP connections using the [MCP Streamable HTTP transport](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports#streamable-http) (spec 2025-03-26). Designed for containerized deployments and tools like n8n that connect to MCP servers over the network.
 
-In http mode, `GRAYLOG_URL` is optional on the server — it can be passed per-request via the `X-Graylog-URL` HTTP header. Similarly, credentials can be forwarded per-request via the `Authorization` header. This allows a single server instance to serve multiple pipelines, each with its own Graylog target and credentials. The MCP server only ever returns tool results to the LLM — credentials are never exposed.
+In http mode the server holds no Graylog credentials: each request carries its own in the `Authorization` header (`Bearer <graylog_api_token>` or `Basic base64(username:password)`), and Graylog enforces that user's permissions. The MCP server only ever returns tool results to the LLM — credentials are never exposed.
+
+The Graylog target is chosen in one of two modes:
+
+| Mode | Server config | `X-Graylog-URL` header | Private/internal Graylog addresses |
+|---|---|---|---|
+| **Pinned** (recommended for shared deployments) | `GRAYLOG_URL` set | Rejected with HTTP 400 | Allowed — the URL is trusted operator config |
+| **Multi-target** | `GRAYLOG_URL` unset | Required on every request | Blocked (SSRF protection: loopback, RFC 1918, link-local, CGNAT, etc. are refused, including via DNS rebinding) |
+
+### Shared deployment for a team
+
+Run one instance pinned to your Graylog behind a TLS-terminating reverse proxy. The server itself speaks plain HTTP, so never expose it directly — tokens would travel in cleartext.
+
+```yaml
+services:
+  graylog-mcp:
+    image: ghcr.io/n0madic/graylog-mcp:latest
+    environment:
+      GRAYLOG_URL: https://graylog.internal:9000
+    expose:
+      - "8090"   # reachable only by the proxy
+  caddy:
+    image: caddy:2
+    ports:
+      - "443:443"
+    command: caddy reverse-proxy --from graylog-mcp.example.com --to graylog-mcp:8090
+```
+
+Each user creates a personal access token in Graylog (*Profile → Edit Tokens*) and adds the server to their client:
+
+```bash
+claude mcp add --transport http graylog https://graylog-mcp.example.com/mcp \
+  --header "Authorization: Bearer <your_graylog_token>"
+```
+
+Recommendations:
+
+- Restrict network access to the service (VPN or IP allowlist). It forwards authentication attempts to Graylog and has no rate limiting of its own — add it at the proxy if the service is widely reachable.
+- Make sure the proxy does not log the `Authorization` header.
+- Use per-user tokens with minimal Graylog permissions rather than a shared admin account.
 
 ## Usage with Claude Desktop
 
@@ -130,7 +169,7 @@ claude mcp add graylog \
 
 ## Usage with n8n
 
-Run the server in http mode using Docker Compose. No Graylog-specific config is needed on the server if you pass credentials per-request from n8n:
+Run the server in http mode using Docker Compose. No Graylog-specific config is needed on the server if you pass the URL and credentials per-request from n8n (multi-target mode; the Graylog URL must resolve to a public address):
 
 ```yaml
 services:
@@ -140,7 +179,7 @@ services:
       - "8090:8090"
 ```
 
-Or set a server-level default URL if all pipelines point to the same Graylog instance:
+Or pin the URL on the server if all pipelines point to the same Graylog instance (internal addresses are allowed in this mode):
 
 ```yaml
 services:
@@ -157,7 +196,7 @@ services:
 | Field | Value |
 |---|---|
 | MCP Server URL | `http://graylog-mcp:8090/mcp` |
-| Header `X-Graylog-URL` | `https://graylog.example.com` (overrides server `GRAYLOG_URL`; omit if already set on the server) |
+| Header `X-Graylog-URL` | `https://graylog.example.com` (only when the server has no `GRAYLOG_URL`; must be omitted otherwise — the request is rejected) |
 | Header `Authorization` | `Bearer <graylog_api_token>` or `Basic base64(username:password)` |
 
 Each n8n pipeline uses its own credential with its own token or username — Graylog enforces per-user access rights on its side. The LLM only ever sees tool results.

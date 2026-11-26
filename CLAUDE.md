@@ -37,7 +37,7 @@ Verify changes compile with `go build ./...`, pass `go vet ./...`, and `go test 
 ## Project structure
 
 ```
-main.go                      Entry point: config -> client -> MCP server -> stdio
+main.go                      Entry point: config -> client -> MCP server -> stdio or Streamable HTTP (authMiddleware, httpBaseClient, SSRF validation)
 config/config.go             Env vars + CLI flags parsing, fail-fast validation
 graylog/
   types.go                   API types: SearchParams, Message (custom JSON), Stream, Field, APIError, Scripting API types
@@ -64,6 +64,16 @@ main.go
   server.NewMCPServer()   MCP server from mark3labs/mcp-go
   tools.RegisterAll()     register all 5 tools with handlers that close over the client
   server.ServeStdio()     blocks, reads JSON-RPC from stdin, writes to stdout
+```
+
+HTTP transport (`GRAYLOG_MCP_TRANSPORT=http`):
+
+```
+main.go
+  httpBaseClient(cfg)     shared transport: plain client if GRAYLOG_URL set, SSRF-safe dialer otherwise
+  tools.RegisterAll()     handlers fetch the per-request client via clientFromContext
+  authMiddleware()        resolve Graylog URL + Authorization header -> per-request client in context
+  NewStreamableHTTPServer stateless, endpoint /mcp, no TLS (expects a TLS-terminating proxy)
 ```
 
 Each tool handler:
@@ -174,7 +184,7 @@ Follow the pattern of existing tools — each file is self-contained with tool d
 
 | Env var | CLI flag | Required | Default | Description |
 |---------|----------|----------|---------|-------------|
-| `GRAYLOG_URL` | `--url` | stdio: yes; http: no | — | Graylog base URL (http mode: override per-request via `X-Graylog-URL` header) |
+| `GRAYLOG_URL` | `--url` | stdio: yes; http: no | — | Graylog base URL (http mode: if set, pinned — `X-Graylog-URL` is rejected; if unset, `X-Graylog-URL` is required per request) |
 | `GRAYLOG_USERNAME` | `--username` | stdio only, if no token | — | Basic auth username |
 | `GRAYLOG_PASSWORD` | `--password` | stdio only, if no token | — | Basic auth password |
 | `GRAYLOG_TOKEN` | `--token` | stdio only, if no user/pass | — | API access token (alternative to username/password) |
@@ -193,6 +203,17 @@ Two mutually exclusive authentication methods are supported:
 2. **API access token** — `GRAYLOG_TOKEN` → Basic Auth with `token_value:token` (Graylog convention)
 
 If a token is provided, it takes precedence. At least one method must be configured or the server exits immediately.
+
+In http mode, server-side credentials are ignored (a warning is printed at startup); each request sends `Authorization: Bearer <token>` or `Authorization: Basic base64(user:pass)`.
+
+### HTTP mode target URL & SSRF
+
+Two mutually exclusive modes, decided by whether `GRAYLOG_URL` is set:
+
+- **Pinned** (`GRAYLOG_URL` set): `authMiddleware` rejects any `X-Graylog-URL` header with 400, so the server can't be used as a proxy to arbitrary hosts. The URL is trusted operator config, so `httpBaseClient` uses a plain transport and private/internal addresses are reachable.
+- **Multi-target** (`GRAYLOG_URL` unset): `X-Graylog-URL` is required and untrusted. It is checked by `validateGraylogOverrideURL` up front, and `httpBaseClient` returns `NewSSRFSafeClient` whose dialer re-checks every resolved IP (DNS rebinding protection).
+
+Don't reintroduce "header overrides server URL" — mixing a trusted URL with untrusted overrides on one transport is what broke internal Graylog access (SSRF dialer blocked the trusted private URL).
 
 ## Graylog API endpoints used
 

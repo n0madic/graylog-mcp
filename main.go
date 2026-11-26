@@ -53,7 +53,7 @@ func main() {
 		// HTTP mode: credentials are provided per-request via the Authorization header.
 		// The auth middleware injects a graylog.Client into the request context before
 		// the MCP server sees the request. The LLM only ever sees tool results.
-		baseClient := graylog.NewSSRFSafeClient(cfg.TLSSkipVerify, cfg.Timeout, isPrivateOrSpecialIP)
+		baseClient := httpBaseClient(cfg)
 		tools.RegisterAll(s, clientFromContext)
 
 		httpSrv := server.NewStreamableHTTPServer(s,
@@ -62,6 +62,9 @@ func main() {
 		)
 
 		fmt.Fprintf(os.Stderr, "Graylog MCP server listening on %s (Streamable HTTP /mcp)\n", cfg.Bind)
+		if cfg.GraylogURL != "" {
+			fmt.Fprintf(os.Stderr, "Graylog URL pinned to %s; X-Graylog-URL header is rejected\n", cfg.GraylogURL)
+		}
 		fmt.Fprintf(os.Stderr, "WARNING: HTTP transport runs without TLS. Authorization headers are transmitted in plaintext. Use a TLS-terminating reverse proxy in production.\n")
 
 		srv := &http.Server{
@@ -104,41 +107,59 @@ func writeJSONError(w http.ResponseWriter, msg string, code int) {
 	w.Write(b) //nolint:errcheck
 }
 
+// httpBaseClient returns the shared transport client for http mode.
+//
+// When the operator configures GRAYLOG_URL, that URL is trusted: it is the only
+// target (X-Graylog-URL is rejected by authMiddleware), so private addresses are
+// allowed and an internal Graylog is reachable. Without GRAYLOG_URL the target
+// comes from an untrusted header, so every connection goes through the
+// SSRF-safe dialer that blocks private and special-use addresses.
+func httpBaseClient(cfg *config.Config) *graylog.Client {
+	if cfg.GraylogURL != "" {
+		return graylog.NewClient("", "", "", cfg.TLSSkipVerify, cfg.Timeout)
+	}
+	return graylog.NewSSRFSafeClient(cfg.TLSSkipVerify, cfg.Timeout, isPrivateOrSpecialIP)
+}
+
 // authMiddleware resolves the Graylog URL and credentials from request headers and
 // injects a per-request *graylog.Client into the context. The MCP server and LLM
 // never see credentials or the target URL — both are fully transparent to the protocol.
 //
 // Headers:
 //
-//	X-Graylog-URL:  https://graylog.example.com   (overrides GRAYLOG_URL; optional if server has GRAYLOG_URL set)
+//	X-Graylog-URL:  https://graylog.example.com   (required if GRAYLOG_URL is not set; rejected if it is)
 //	Authorization:  Bearer <graylog_api_token>
 //	Authorization:  Basic base64(username:password)
 func authMiddleware(cfg *config.Config, baseClient *graylog.Client) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rawGraylogURL := r.Header.Get("X-Graylog-URL")
-			graylogURL := rawGraylogURL
-			if graylogURL == "" {
-				graylogURL = cfg.GraylogURL
-			}
-			if graylogURL == "" {
-				writeJSONError(w, "Graylog URL required", http.StatusBadRequest)
-				return
-			}
+			graylogURL := cfg.GraylogURL
 
-			if err := validateGraylogURL(graylogURL); err != nil {
+			if graylogURL != "" {
+				// Pinned URL: the server is not an open proxy to arbitrary hosts.
 				if rawGraylogURL != "" {
+					writeJSONError(w, "X-Graylog-URL is not allowed: server has a fixed Graylog URL", http.StatusBadRequest)
+					return
+				}
+				if err := validateGraylogURL(graylogURL); err != nil {
+					writeJSONError(w, "invalid GRAYLOG_URL: "+err.Error(), http.StatusBadRequest)
+					return
+				}
+			} else {
+				if rawGraylogURL == "" {
+					writeJSONError(w, "Graylog URL required: set X-Graylog-URL header", http.StatusBadRequest)
+					return
+				}
+				if err := validateGraylogURL(rawGraylogURL); err != nil {
 					writeJSONError(w, "invalid X-Graylog-URL: "+err.Error(), http.StatusBadRequest)
 					return
 				}
-				writeJSONError(w, "invalid GRAYLOG_URL: "+err.Error(), http.StatusBadRequest)
-				return
-			}
-			if rawGraylogURL != "" {
 				if err := validateGraylogOverrideURL(rawGraylogURL); err != nil {
 					writeJSONError(w, "invalid X-Graylog-URL: "+err.Error(), http.StatusBadRequest)
 					return
 				}
+				graylogURL = rawGraylogURL
 			}
 
 			authHeader := r.Header.Get("Authorization")

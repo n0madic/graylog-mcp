@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,7 +128,8 @@ func TestClientFromAuthHeader(t *testing.T) {
 }
 
 func TestAuthMiddlewareRejectsPrivateLoopbackAndLinkLocalOverrides(t *testing.T) {
-	cfg := &config.Config{GraylogURL: "https://8.8.8.8"}
+	// No server URL: X-Graylog-URL is the only source and must pass SSRF checks.
+	cfg := &config.Config{}
 	baseClient := graylog.NewClient("", "", "", false, 2*time.Second)
 
 	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -158,4 +161,90 @@ func TestAuthMiddlewareRejectsPrivateLoopbackAndLinkLocalOverrides(t *testing.T)
 			}
 		})
 	}
+}
+
+// When the operator pins GRAYLOG_URL, clients must not be able to redirect the
+// server (and their credentials) to another host via X-Graylog-URL.
+func TestAuthMiddlewareRejectsOverrideWhenServerURLConfigured(t *testing.T) {
+	cfg := &config.Config{GraylogURL: "https://graylog.internal"}
+	baseClient := httpBaseClient(cfg)
+
+	called := false
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusNoContent)
+	})
+	handler := authMiddleware(cfg, baseClient)(next)
+
+	for _, override := range []string{"https://8.8.8.8", "https://graylog.internal"} {
+		t.Run(override, func(t *testing.T) {
+			called = false
+			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			req.Header.Set("Authorization", "Bearer token")
+			req.Header.Set("X-Graylog-URL", override)
+			rr := httptest.NewRecorder()
+
+			handler.ServeHTTP(rr, req)
+			if rr.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d", rr.Code)
+			}
+			if called {
+				t.Fatal("next handler must not be called")
+			}
+		})
+	}
+}
+
+// A server-configured URL pointing at a private address must be accepted by the
+// middleware (no SSRF rejection) and the request must reach the MCP handler.
+func TestAuthMiddlewareAcceptsPrivateServerURL(t *testing.T) {
+	cfg := &config.Config{GraylogURL: "http://10.0.0.5:9000"}
+	baseClient := httpBaseClient(cfg)
+
+	var got *graylog.Client
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = clientFromContext(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	})
+	handler := authMiddleware(cfg, baseClient)(next)
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer token")
+	rr := httptest.NewRecorder()
+
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("expected 204, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if got == nil {
+		t.Fatal("expected per-request client in context")
+	}
+}
+
+// Regression: in http mode the SSRF-safe dialer blocked every private address,
+// including the operator-configured GRAYLOG_URL, so an internal Graylog was
+// unreachable. The trusted server URL must connect; header-only mode must not.
+func TestHTTPBaseClientPrivateAddressHandling(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"total":0,"streams":[]}`)) //nolint:errcheck
+	}))
+	defer srv.Close()
+
+	t.Run("server URL configured allows loopback", func(t *testing.T) {
+		cfg := &config.Config{GraylogURL: srv.URL, Timeout: 2 * time.Second}
+		c := httpBaseClient(cfg).CloneWithAuth(srv.URL, "token", "token")
+		if _, err := c.GetStreams(context.Background()); err != nil {
+			t.Fatalf("expected success against configured private URL, got %v", err)
+		}
+	})
+
+	t.Run("no server URL blocks loopback", func(t *testing.T) {
+		cfg := &config.Config{Timeout: 2 * time.Second}
+		c := httpBaseClient(cfg).CloneWithAuth(srv.URL, "token", "token")
+		_, err := c.GetStreams(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "blocked") {
+			t.Fatalf("expected SSRF block error, got %v", err)
+		}
+	})
 }
