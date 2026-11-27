@@ -254,11 +254,10 @@ type viewsResultMessage struct {
 // Scripting API types (POST /api/search/aggregate)
 
 type ScriptingTimeRange struct {
-	Type    string `json:"type"`
-	Range   int    `json:"range,omitempty"`
-	From    string `json:"from,omitempty"`
-	To      string `json:"to,omitempty"`
-	Keyword string `json:"keyword,omitempty"`
+	Type  string `json:"type"`
+	Range int    `json:"range,omitempty"`
+	From  string `json:"from,omitempty"`
+	To    string `json:"to,omitempty"`
 }
 
 type ScriptingGrouping struct {

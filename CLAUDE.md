@@ -44,8 +44,8 @@ graylog/
   client.go                  HTTP client: Basic Auth, search (Views API), aggregate (Scripting API), streams, fields, message
 dedup/dedup.go               SHA256-based log deduplication, custom MarshalJSON (omits _id), CapMessageIDs
 tools/
-  helpers.go                 toolSuccess/toolSuccessJSON/toolError response builders, param extraction
-  fit_result.go              Generic progressive response fitting (resultAdapter + fitResult)
+  helpers.go                 toolSuccess/toolSuccessJSON/toolError response builders, param extraction, pagination (setPagination, pageGroups)
+  fit_result.go              Generic progressive response fitting (resultAdapter + fitResult, fitListResult for list tools)
   search_logs.go             search_logs tool + executeSearch (optional stream_id for stream filtering, extract_templates for ULP templateization)
   templateize.go             ULP-based log templateization: templateizeMessages, capTemplateMessageIDs, fitTemplateSearchResult
   list_streams.go            list_streams tool (filters disabled, optional title substring filter)
@@ -94,7 +94,7 @@ Each tool handler:
 ### Parameter access
 - All tool params come from `request.Params.Arguments` (`map[string]any`)
 - Use helpers from `tools/helpers.go`: `getStringParam`, `getStrictNonNegativeIntParam`, `getBoolParam`
-- JSON numbers arrive as `float64` — `getStrictNonNegativeIntParam` handles `float64`, `int`, and `json.Number`
+- JSON numbers arrive as `float64` — `getStrictNonNegativeIntParam` handles `float64`, `int`, and `json.Number`; JSON `null` is treated as absent (default value), since some clients send every optional param
 - Defaults are handled in the helper calls or after extraction (e.g. limit defaults to 50)
 
 ### Message type
@@ -105,7 +105,8 @@ Each tool handler:
 ### Search routing
 - `client.Search()` builds a Views API request (`POST /api/views/search/sync`): if `from` AND `to` are set → absolute timerange, otherwise → relative timerange
 - Default relative range is 300 seconds (5 minutes)
-- Limit is capped at 10000 (Elasticsearch limitation)
+- `search_logs` caps `limit` at `maxSearchLimit` (10000, Elasticsearch max result window); `client.Search` itself does not cap
+- `client.do` (shared by `doGet`/`doPost`) reads at most 10 MiB of a response; a larger successful response returns `graylog.ErrResponseTooLarge` instead of truncated JSON
 - Stream filtering is done via `StreamIDs` field in `SearchParams`, translated to Views filter objects
 - Graylog Views API returns HTTP 200 with `results.q1.errors` populated when a query fails (parse error, invalid sort field, stream permission). `client.Search` checks `errors` before the `msgs` search-type lookup and surfaces the description as `Graylog query error: …`; otherwise the missing-`msgs` branch produces a generic, uninformative message that hides the real cause. Empty result sets are NOT this case — Graylog returns `msgs` with empty `messages` and `total_results: 0`.
 
@@ -126,22 +127,25 @@ Each tool handler:
 - `DedupResult.Count` is the authoritative total occurrence count; `message_ids` is capped to 5 but `count` always reflects the full number
 - `CapMessageIDs(results, 5)` is applied immediately after `Deduplicate`, before `fitResult` — the cap is always enforced
 - Dedup response key is `total_raw_results` (not `total_results`) to signal it is the raw Graylog match count, not the unique-group count
-- Dedup response key `unique_in_batch` is the count of unique groups in the fetched batch (not a global unique count)
+- Dedup response key `unique_in_batch` is the count of unique groups in the fetched batch (not a global unique count); `messages_analyzed` is the batch size
+- Dedup and templates page over groups with `pageGroups`: `offset`/`limit` count groups, never raw messages. `has_more` is true when the batch has groups past the page, or (dedup only — groups keep first-occurrence order, so a larger batch only appends) the page is full and a larger batch is still possible (Graylog has more messages and the fetch is below `maxSearchLimit`) — never compare group offsets with the raw `total_results`
+- An empty result in dedup/template mode keeps that mode's response shape (`deduplicated: []` / `templates: []`) with the requested `limit`/`offset`
 
 ### Templateization (ULP)
 - `extract_templates` param on `search_logs` enables ULP-based log pattern mining via `github.com/n0madic/go-ulp`
 - Mutually exclusive with `deduplicate` — templateization subsumes dedup (groups similar, not just identical)
 - Newlines in messages are replaced with spaces before feeding to ULP (it reads line-by-line)
+- ULP `LineID` is 1-based and ULP skips empty lines: empty messages are replaced with `emptyMessagePlaceholder` so line N always maps to `messages[N-1]`
 - `MessageIDs` capped to 5 per template (same convention as dedup)
-- Templates sorted by count descending (most frequent patterns first)
-- Overfetch strategy same as dedup — `limit * 3` for better template coverage
+- Templates sorted by count descending (most frequent patterns first), stable for equal counts; `offset`/`limit` apply to templates
+- Fetches `limit * 3` messages, independent of `offset`: template counts (and so their order) depend on the batch, so every page must analyze the same batch or pages would duplicate/skip templates. Unlike dedup, the batch never grows with `offset`, so `pageGroups` gets `canFetchMore = false`
 - Fitting: truncate template strings → halve template count → metadata-only last resort
 
 ### Tool responses
 - `toolSuccess(data)` serializes with `json.Marshal` to JSON text
 - `toolSuccessJSON(data []byte)` wraps pre-serialized JSON (avoids double-marshal after fitting)
 - `toolError(msg)` sets `IsError: true` with text content
-- Search results include `has_more` boolean for pagination awareness
+- Search results include `has_more` and, when it is true, `next_offset` (set via `setPagination`). Fitting updates `next_offset` when it drops results, so clients must page with `next_offset`, not `offset + limit`
 
 ### Response size fitting
 - All tools use hardcoded `defaultMaxResultSize` (50000 bytes) — defined in `tools/helpers.go`
@@ -149,10 +153,12 @@ Each tool handler:
   - Phase 1: Progressive message truncation (500 → 200 → 100 → 50 chars)
   - Phase 2: Halve message count repeatedly (`reduceMsgs` returns `false` when can't reduce further)
   - Last resort (search only): metadata-only response with hint to use `fields` parameter
+- `list_fields`/`list_streams` use `fitListResult[T]`: halve the list, keep the full `total`, add a `hint` to use the name/title filter
 - `response_truncated: true` flag added when any truncation occurs
 - Dedup `message_ids` capping (max 5) is done **before** `fitResult`, not inside it — `resultAdapter` has no `capIDs` phase
 - `get_log_context` `reduceMsgs` sets `context_incomplete = true` whenever it reduces the message window, so `context_incomplete` and `response_truncated` stay consistent
 - `get_log_context` always deduplicates by message ID and overfetches to fill context windows
+- `messages_before` is chronological, so the messages closest to the target are at the end: both the `before` cut and `reduceMsgs` keep the tail of `messages_before` and the head of `messages_after`
 
 ## MCP SDK
 
@@ -178,7 +184,8 @@ Follow the pattern of existing tools — each file is self-contained with tool d
 
 1. Add response types to `graylog/types.go`
 2. Add method to `graylog/client.go` using `c.doGet(ctx, path, params)` or `c.doPost(ctx, path, body)`
-3. `doGet`/`doPost` handle: Basic Auth, required headers, error status codes → `*APIError`
+3. `doGet`/`doPost` delegate to `do`, which handles: Basic Auth, required headers, error status codes → `*APIError`, the 10 MiB response cap → `ErrResponseTooLarge`
+4. Path segments built from tool input must be `url.PathEscape`d and must reject `.`/`..` (see `GetMessage`) — `url.JoinPath` resolves dot segments
 
 ## Configuration
 
@@ -213,6 +220,10 @@ Two mutually exclusive modes, decided by whether `GRAYLOG_URL` is set:
 - **Pinned** (`GRAYLOG_URL` set): `authMiddleware` rejects any `X-Graylog-URL` header with 400, so the server can't be used as a proxy to arbitrary hosts. The URL is trusted operator config, so `httpBaseClient` uses a plain transport and private/internal addresses are reachable.
 - **Multi-target** (`GRAYLOG_URL` unset): `X-Graylog-URL` is required and untrusted. It is checked by `validateGraylogOverrideURL` up front, and `httpBaseClient` returns `NewSSRFSafeClient` whose dialer re-checks every resolved IP (DNS rebinding protection).
 
+`isPrivateOrSpecialIP` combines the `net.IP` predicates with `blockedNets` (0.0.0.0/8, CGNAT, 192.0.0.0/24, 198.18.0.0/15, 240.0.0.0/4, local-use NAT64 64:ff9b:1::/48). Well-known NAT64 addresses (64:ff9b::/96) are judged by their embedded IPv4 address.
+
+Other HTTP server limits: `authMiddleware` caps request bodies at `maxRequestBodySize` (1 MiB) because mcp-go reads the whole body and any bearer token passes the middleware; `WriteTimeout` is `httpWriteTimeout(cfg.Timeout)` (3 sequential Graylog calls + margin) so `get_log_context` can finish.
+
 Don't reintroduce "header overrides server URL" — mixing a trusted URL with untrusted overrides on one transport is what broke internal Graylog access (SSRF dialer blocked the trusted private URL).
 
 ## Graylog API endpoints used
@@ -233,7 +244,7 @@ All requests include: `Accept: application/json`, `X-Requested-By: XMLHttpReques
 - Graylog's `/api/system/fields` returns `{"fields": ["name1", "name2", ...]}` (stringArrayMap — array of strings, no types) — `GetFields` builds a `FieldsResponse` map with only `FieldName`, `PhysicalType` is absent
 - `Message.Extra` is `json:"-"` — custom marshal/unmarshal handles it, don't add json tags
 - Stream filtering via optional `stream_id` param in `search_logs`, `get_log_context`, and `aggregate_logs` — Views tools use `StreamIDs` in `SearchParams` (filter objects), `aggregate_logs` uses `Streams` field in `ScriptingAggregateRequest`
-- `get_log_context` uses epoch boundaries (`1970-01-01` / `2099-12-31`) for before/after searches and filters out the target message by ID; optional `stream_id` restricts context to a specific stream
+- `get_log_context` uses epoch boundaries (`1970-01-01` / `2099-12-31`) for before/after searches and filters out the target message by ID; optional `stream_id` restricts context to a specific stream. A target without a timestamp is a tool error: an empty `from`/`to` would make `client.Search` fall back to a relative range
 - `/api/messages/{index}/{id}` returns `{"message": {"fields": {actual data including _id}, ...metadata...}, "index": "..."}` — real message fields are nested inside `message.fields`, not at the top level; `GetMessage` extracts and re-unmarshals them into `Message`
 - Token auth uses Basic Auth with `token_value` as username and literal `"token"` as password — this is a Graylog convention, not a custom scheme
 - If both `GRAYLOG_TOKEN` and `GRAYLOG_USERNAME`/`GRAYLOG_PASSWORD` are set, token takes precedence

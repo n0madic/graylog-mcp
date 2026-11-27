@@ -45,9 +45,9 @@ func listFieldsHandler(getClient ClientFunc) func(ctx context.Context, request m
 
 		sort.Strings(fields)
 
-		return toolSuccess(map[string]any{
+		return fitListResult[string](map[string]any{
 			"fields": fields,
 			"total":  len(fields),
-		}), nil
+		}, "fields", "Field list truncated to fit the response size; use name_filter to narrow it.", defaultMaxResultSize)
 	}
 }

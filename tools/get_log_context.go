@@ -9,7 +9,6 @@ import (
 )
 
 const (
-	contextResultMaxSize        = 50000
 	contextOverfetchMultiplier  = 3
 	contextMaxFetchLimitPerSide = 1501
 )
@@ -91,6 +90,11 @@ func getLogContextHandler(getClient ClientFunc) func(ctx context.Context, reques
 		}
 
 		timestamp := target.Message.Timestamp
+		if timestamp == "" {
+			// Without a timestamp the before/after searches would silently fall back
+			// to a relative range and return unrelated messages.
+			return toolError("target message has no timestamp: cannot build a context window (check 'index' and 'message_id')"), nil
+		}
 
 		result := map[string]any{
 			"target_message": target,
@@ -123,8 +127,9 @@ func getLogContextHandler(getClient ClientFunc) func(ctx context.Context, reques
 			messagesBefore[i], messagesBefore[j] = messagesBefore[j], messagesBefore[i]
 		}
 		messagesBefore = deduplicateContextMessagesByID(messagesBefore)
+		// Keep the messages closest to the target: in chronological order they are at the end.
 		if len(messagesBefore) > before {
-			messagesBefore = messagesBefore[:before]
+			messagesBefore = messagesBefore[len(messagesBefore)-before:]
 		}
 
 		// Search for messages after
@@ -174,7 +179,7 @@ func getLogContextHandler(getClient ClientFunc) func(ctx context.Context, reques
 		result["messages_after"] = messagesAfter
 		result["context_incomplete"] = len(messagesBefore) < before || len(messagesAfter) < after
 
-		return fitContextResult(result, contextResultMaxSize)
+		return fitContextResult(result, defaultMaxResultSize)
 	}
 }
 
@@ -197,8 +202,9 @@ func fitContextResult(result map[string]any, maxSize int) (*mcp.CallToolResult, 
 			if newAfter < 1 && after > 0 {
 				newAfter = 1
 			}
-			reduceContextMessages(result, "messages_before", newBefore)
-			reduceContextMessages(result, "messages_after", newAfter)
+			// Drop the messages furthest from the target on each side.
+			reduceContextMessages(result, "messages_before", newBefore, true)
+			reduceContextMessages(result, "messages_after", newAfter, false)
 			result["context_incomplete"] = true
 			return true
 		},
@@ -322,10 +328,17 @@ func contextMessageCount(result map[string]any, key string) int {
 	return 0
 }
 
-func reduceContextMessages(result map[string]any, key string, count int) {
+// reduceContextMessages keeps count messages under key: the last ones when
+// keepTail is set (before-context, closest to the target at the end), the
+// first ones otherwise (after-context).
+func reduceContextMessages(result map[string]any, key string, count int, keepTail bool) {
 	if messages, ok := result[key].([]graylog.MessageWrapper); ok {
 		if count < len(messages) {
-			result[key] = messages[:count]
+			if keepTail {
+				result[key] = messages[len(messages)-count:]
+			} else {
+				result[key] = messages[:count]
+			}
 		}
 	}
 }

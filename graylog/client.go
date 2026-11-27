@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,13 @@ import (
 	"strings"
 	"time"
 )
+
+// maxResponseBodySize caps how much of a Graylog response is read into memory.
+const maxResponseBodySize = 10 << 20
+
+// ErrResponseTooLarge is returned when a successful Graylog response exceeds
+// maxResponseBodySize. Parsing the truncated JSON would fail with an opaque error.
+var ErrResponseTooLarge = errors.New("response from Graylog is too large")
 
 type Client struct {
 	baseURL    string
@@ -127,30 +135,7 @@ func (c *Client) doGet(ctx context.Context, path string, params url.Values) ([]b
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
 
-	req.SetBasicAuth(c.username, c.password)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-Requested-By", "XMLHttpRequest")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("executing request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
-	if err != nil {
-		return nil, fmt.Errorf("reading response body: %w", err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &APIError{
-			StatusCode: resp.StatusCode,
-			Body:       string(body),
-			Path:       path,
-		}
-	}
-
-	return body, nil
+	return c.do(req, path)
 }
 
 func (c *Client) doPost(ctx context.Context, path string, body any) ([]byte, error) {
@@ -168,10 +153,17 @@ func (c *Client) doPost(ctx context.Context, path string, body any) ([]byte, err
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
+	req.Header.Set("Content-Type", "application/json")
 
+	return c.do(req, path)
+}
+
+// do sends req with Basic Auth and the headers Graylog requires and returns the
+// response body. Non-2xx statuses become *APIError; a successful response larger
+// than maxResponseBodySize becomes ErrResponseTooLarge.
+func (c *Client) do(req *http.Request, path string) ([]byte, error) {
 	req.SetBasicAuth(c.username, c.password)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Requested-By", "XMLHttpRequest")
 
 	resp, err := c.httpClient.Do(req)
@@ -180,20 +172,28 @@ func (c *Client) doPost(ctx context.Context, path string, body any) ([]byte, err
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
+	// Read one byte past the cap to tell a full-size body from a truncated one.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodySize+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading response body: %w", err)
+	}
+	tooLarge := len(body) > maxResponseBodySize
+	if tooLarge {
+		body = body[:maxResponseBodySize]
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &APIError{
 			StatusCode: resp.StatusCode,
-			Body:       string(respBody),
+			Body:       string(body),
 			Path:       path,
 		}
 	}
+	if tooLarge {
+		return nil, fmt.Errorf("%w: over %d MiB; reduce 'limit' or select specific 'fields'", ErrResponseTooLarge, maxResponseBodySize>>20)
+	}
 
-	return respBody, nil
+	return body, nil
 }
 
 func (c *Client) Search(ctx context.Context, params SearchParams) (*SearchResponse, error) {
@@ -356,6 +356,14 @@ func (c *Client) Aggregate(ctx context.Context, req ScriptingAggregateRequest) (
 }
 
 func (c *Client) GetMessage(ctx context.Context, index, messageID string) (*MessageWrapper, error) {
+	// url.PathEscape keeps "." and "..", and url.JoinPath resolves them, so such
+	// a segment would move the request outside /api/messages.
+	for _, seg := range []string{index, messageID} {
+		if seg == "" || seg == "." || seg == ".." {
+			return nil, fmt.Errorf("invalid index or message ID %q", seg)
+		}
+	}
+
 	path := fmt.Sprintf("/api/messages/%s/%s", url.PathEscape(index), url.PathEscape(messageID))
 	data, err := c.doGet(ctx, path, nil)
 	if err != nil {

@@ -16,6 +16,10 @@ type TemplateResult struct {
 	MessageIDs []string `json:"message_ids"`
 }
 
+// emptyMessagePlaceholder replaces empty messages before parsing: ULP skips
+// empty lines, which would break the line → message mapping.
+const emptyMessagePlaceholder = "<empty message>"
+
 // templateizeMessages extracts log templates from messages using ULP pattern mining.
 // It returns templates sorted by count (most frequent first).
 func templateizeMessages(messages []graylog.MessageWrapper) ([]TemplateResult, error) {
@@ -30,6 +34,9 @@ func templateizeMessages(messages []graylog.MessageWrapper) ([]TemplateResult, e
 		// ULP reads line-by-line; replace newlines so each message stays on one line.
 		line := strings.ReplaceAll(mw.Message.Message, "\n", " ")
 		line = strings.ReplaceAll(line, "\r", " ")
+		if line == "" {
+			line = emptyMessagePlaceholder
+		}
 		lines[i] = line
 		messageIDs[i] = mw.Message.ID
 	}
@@ -57,8 +64,9 @@ func templateizeMessages(messages []graylog.MessageWrapper) ([]TemplateResult, e
 		ids := make([]string, 0)
 		for _, eid := range tmpl.EventIDs {
 			for _, lineID := range groupEvents[eid] {
-				if lineID >= 0 && lineID < len(messageIDs) {
-					ids = append(ids, messageIDs[lineID])
+				// ULP numbers lines from 1: line N is messages[N-1].
+				if idx := lineID - 1; idx >= 0 && idx < len(messageIDs) {
+					ids = append(ids, messageIDs[idx])
 				}
 			}
 		}
@@ -70,8 +78,9 @@ func templateizeMessages(messages []graylog.MessageWrapper) ([]TemplateResult, e
 		})
 	}
 
-	// Sort by count descending (most frequent first).
-	sort.Slice(results, func(i, j int) bool {
+	// Sort by count descending (most frequent first). Stable sort keeps ULP's
+	// deterministic order for equal counts, so pages are consistent across calls.
+	sort.SliceStable(results, func(i, j int) bool {
 		return results[i].Count > results[j].Count
 	})
 
@@ -103,18 +112,20 @@ func fitTemplateSearchResult(result map[string]any, maxSize int) (*mcp.CallToolR
 				return false
 			}
 			newCount := len(templates) / 2
-			if newCount < 1 {
-				newCount = 1
-			}
 			result["templates"] = templates[:newCount]
+			offset, _ := result["offset"].(int)
+			setPagination(result, offset, newCount, true)
 			return true
 		},
 		lastResort: func() map[string]any {
 			return map[string]any{
 				"total_results":      result["total_results"],
 				"template_count":     result["template_count"],
+				"limit":              result["limit"],
+				"offset":             result["offset"],
+				"has_more":           true,
 				"response_truncated": true,
-				"error":              "Response too large even after truncation. Use 'fields' parameter or reduce the search scope.",
+				"error":              "Response too large even after truncation. Narrow the query or reduce 'limit'.",
 			}
 		},
 	}

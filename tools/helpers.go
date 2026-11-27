@@ -11,8 +11,40 @@ import (
 	"github.com/n0madic/graylog-mcp/graylog"
 )
 
-// defaultMaxResultSize is the maximum response size in bytes for search and aggregation tools.
+// defaultMaxResultSize is the maximum response size in bytes for all tools.
 const defaultMaxResultSize = 50000
+
+// maxSearchLimit is Elasticsearch's max result window: the largest number of
+// messages a single Graylog search can return.
+const maxSearchLimit = 10000
+
+// setPagination records has_more and, when another page exists, next_offset —
+// the offset to request next. next_offset accounts for results dropped by size
+// fitting, so callers must not derive the next page from offset+limit.
+func setPagination(result map[string]any, offset, returned int, hasMore bool) {
+	result["has_more"] = hasMore
+	if hasMore {
+		result["next_offset"] = offset + returned
+	} else {
+		delete(result, "next_offset")
+	}
+}
+
+// pageGroups applies the caller's offset/limit to grouped results (dedup groups
+// or templates) built from one fetched batch of raw messages. hasMore is true
+// when the batch has groups past this page, or when the page is full and the
+// next page's larger batch may yield more groups (canFetchMore).
+func pageGroups[T any](groups []T, offset, limit int, canFetchMore bool) ([]T, bool) {
+	total := len(groups)
+	start := min(offset, total)
+	end := min(start+limit, total)
+	page := groups[start:end]
+	if page == nil {
+		page = []T{} // serialize as [] rather than null
+	}
+	hasMore := end < total || (len(page) == limit && canFetchMore)
+	return page, hasMore
+}
 
 // ClientFunc resolves the Graylog client for a given request context.
 // In stdio mode it returns the static client ignoring the context;
@@ -68,7 +100,8 @@ func getStringParam(args map[string]any, key string) string {
 
 func getStrictNonNegativeIntParam(args map[string]any, key string, defaultVal int) (int, error) {
 	v, ok := args[key]
-	if !ok {
+	// JSON null means "not set": some clients send every optional parameter.
+	if !ok || v == nil {
 		return defaultVal, nil
 	}
 

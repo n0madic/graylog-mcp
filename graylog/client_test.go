@@ -1,8 +1,10 @@
 package graylog
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -51,6 +53,66 @@ func TestSearchSurfacesQueryErrors(t *testing.T) {
 	}
 	if strings.Contains(msg, "missing search type") {
 		t.Errorf("error should not fall through to generic missing-msgs message, got: %q", msg)
+	}
+}
+
+// Regression: responses over the 10 MiB read cap were silently truncated and
+// then failed with an opaque "unexpected end of JSON input" parse error.
+func TestOversizedResponseReturnsExplicitError(t *testing.T) {
+	status := http.StatusOK
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		w.Write(bytes.Repeat([]byte("a"), maxResponseBodySize+1)) //nolint:errcheck
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "user", "pass", false, 10*time.Second)
+
+	t.Run("GET", func(t *testing.T) {
+		_, err := c.GetStreams(context.Background())
+		if !errors.Is(err, ErrResponseTooLarge) {
+			t.Fatalf("expected ErrResponseTooLarge, got %v", err)
+		}
+	})
+	t.Run("POST", func(t *testing.T) {
+		_, err := c.Search(context.Background(), SearchParams{Query: "*", Limit: 10})
+		if !errors.Is(err, ErrResponseTooLarge) {
+			t.Fatalf("expected ErrResponseTooLarge, got %v", err)
+		}
+	})
+	t.Run("error status stays APIError", func(t *testing.T) {
+		status = http.StatusInternalServerError
+		_, err := c.GetStreams(context.Background())
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("expected *APIError with status 500, got %v", err)
+		}
+	})
+}
+
+// Regression: url.PathEscape keeps "." and "..", and url.JoinPath resolves them,
+// so index=".." turned /api/messages/../X into a request to /api/X.
+func TestGetMessageRejectsDotSegments(t *testing.T) {
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Write([]byte(`{}`)) //nolint:errcheck
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "user", "pass", false, 2*time.Second)
+	for _, tc := range []struct{ index, id string }{
+		{"..", "users"},
+		{".", "users"},
+		{"graylog_0", ".."},
+		{"graylog_0", "."},
+	} {
+		if _, err := c.GetMessage(context.Background(), tc.index, tc.id); err == nil {
+			t.Errorf("GetMessage(%q, %q): expected error", tc.index, tc.id)
+		}
+	}
+	if requests != 0 {
+		t.Fatalf("expected no requests to Graylog, got %d", requests)
 	}
 }
 

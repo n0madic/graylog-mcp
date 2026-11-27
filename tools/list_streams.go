@@ -57,9 +57,9 @@ func listStreamsHandler(getClient ClientFunc) func(ctx context.Context, request 
 			})
 		}
 
-		return toolSuccess(map[string]any{
+		return fitListResult[streamOutput](map[string]any{
 			"streams": streams,
 			"total":   len(streams),
-		}), nil
+		}, "streams", "Stream list truncated to fit the response size; use title_filter to narrow it.", defaultMaxResultSize)
 	}
 }

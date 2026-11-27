@@ -262,6 +262,128 @@ func TestGetLogContextFieldsFiltering(t *testing.T) {
 	}
 }
 
+// newContextTestServer serves a target message with the given fields and answers
+// before (DESC) / after (ASC) searches with the given messages.
+func newContextTestServer(t *testing.T, targetFields map[string]any, before, after []testLogMessage, searchCalls *int) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/messages/test-index/target":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"message": map[string]any{"fields": targetFields},
+				"index":   "test-index",
+			})
+		case "/api/views/search/sync":
+			if searchCalls != nil {
+				*searchCalls++
+			}
+			call, err := parseContextSearchCall(r)
+			if err != nil {
+				t.Errorf("failed to parse search call: %v", err)
+				return
+			}
+			if call.Order == "DESC" {
+				writeViewsSearchResponse(w, len(before), before)
+			} else {
+				writeViewsSearchResponse(w, len(after), after)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+// Regression: the before window was cut from the head of the chronologically
+// ordered list, returning the oldest overfetched messages instead of the ones
+// immediately preceding the target.
+func TestGetLogContextBeforeKeepsClosestMessages(t *testing.T) {
+	target := map[string]any{"_id": "target", "timestamp": "2024-01-01T00:00:10.000Z", "message": "target"}
+	// DESC order, as Graylog returns it: closest to the target first.
+	before := []testLogMessage{
+		{ID: "b-1", Timestamp: "2024-01-01T00:00:09.000Z", Message: "b1"},
+		{ID: "b-2", Timestamp: "2024-01-01T00:00:08.000Z", Message: "b2"},
+		{ID: "b-3", Timestamp: "2024-01-01T00:00:07.000Z", Message: "b3"},
+		{ID: "b-4", Timestamp: "2024-01-01T00:00:06.000Z", Message: "b4"},
+		{ID: "b-5", Timestamp: "2024-01-01T00:00:05.000Z", Message: "b5"},
+	}
+	server := newContextTestServer(t, target, before, nil, nil)
+	defer server.Close()
+
+	client := graylog.NewClient(server.URL, "token", "token", false, 2*time.Second)
+	handler := getLogContextHandler(func(_ context.Context) *graylog.Client { return client })
+
+	req := mcp.CallToolRequest{}
+	req.Params.Arguments = map[string]any{
+		"message_id": "target",
+		"index":      "test-index",
+		"before":     float64(2),
+		"after":      float64(0),
+	}
+	result, err := handler(context.Background(), req)
+	if err != nil {
+		t.Fatalf("handler returned error: %v", err)
+	}
+
+	payload := decodeToolResultJSON(t, result)
+	beforeIDs := extractContextMessageIDs(t, payload, "messages_before")
+	if !reflect.DeepEqual(beforeIDs, []string{"b-2", "b-1"}) {
+		t.Fatalf("expected the two messages closest to the target in chronological order, got %#v", beforeIDs)
+	}
+}
+
+// Regression: size fitting halved messages_before from the head, dropping the
+// messages closest to the target first.
+func TestFitContextResultReduceKeepsClosestBeforeMessages(t *testing.T) {
+	blob := strings.Repeat("x", 1000)
+	mk := func(id string) graylog.MessageWrapper {
+		return graylog.MessageWrapper{Message: graylog.Message{ID: id, Message: id, Extra: map[string]any{"blob": blob}}}
+	}
+	result := map[string]any{
+		"target_message":     &graylog.MessageWrapper{Message: graylog.Message{ID: "target", Message: "target"}},
+		"messages_before":    []graylog.MessageWrapper{mk("b-4"), mk("b-3"), mk("b-2"), mk("b-1")},
+		"messages_after":     []graylog.MessageWrapper{mk("a-1"), mk("a-2"), mk("a-3"), mk("a-4")},
+		"context_incomplete": false,
+	}
+
+	toolResult, err := fitContextResult(result, 5000)
+	if err != nil {
+		t.Fatalf("fitContextResult returned error: %v", err)
+	}
+
+	payload := decodeToolResultJSON(t, toolResult)
+	if got := extractContextMessageIDs(t, payload, "messages_before"); !reflect.DeepEqual(got, []string{"b-2", "b-1"}) {
+		t.Fatalf("expected closest before messages to survive reduction, got %#v", got)
+	}
+	if got := extractContextMessageIDs(t, payload, "messages_after"); !reflect.DeepEqual(got, []string{"a-1", "a-2"}) {
+		t.Fatalf("expected closest after messages to survive reduction, got %#v", got)
+	}
+}
+
+// Regression: a target without a timestamp silently produced a relative
+// 5-minute search instead of a window around the target.
+func TestGetLogContextRejectsTargetWithoutTimestamp(t *testing.T) {
+	searchCalls := 0
+	server := newContextTestServer(t, map[string]any{"_id": "target", "message": "no ts"}, nil, nil, &searchCalls)
+	defer server.Close()
+
+	client := graylog.NewClient(server.URL, "token", "token", false, 2*time.Second)
+	handler := getLogContextHandler(func(_ context.Context) *graylog.Client { return client })
+
+	req := mcp.CallToolRequest{}
+	req.Params.Arguments = map[string]any{"message_id": "target", "index": "test-index"}
+	result, err := handler(context.Background(), req)
+	if err != nil {
+		t.Fatalf("handler returned error: %v", err)
+	}
+	if !result.IsError {
+		t.Fatal("expected IsError=true for a target message without timestamp")
+	}
+	if searchCalls != 0 {
+		t.Fatalf("expected no context searches, got %d", searchCalls)
+	}
+}
+
 func parseContextSearchCall(r *http.Request) (contextSearchCall, error) {
 	var req struct {
 		Queries []struct {

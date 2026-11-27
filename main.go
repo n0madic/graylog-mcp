@@ -18,10 +18,38 @@ import (
 	"github.com/n0madic/graylog-mcp/tools"
 )
 
-var cgnatBlock *net.IPNet
+// maxRequestBodySize bounds MCP request bodies: mcp-go reads the whole body into
+// memory, and authMiddleware accepts any bearer token without verifying it.
+const maxRequestBodySize = 1 << 20
 
-func init() {
-	_, cgnatBlock, _ = net.ParseCIDR("100.64.0.0/10")
+// graylogCallsPerTool is the largest number of sequential Graylog requests one
+// tool call makes (get_log_context: target message, before and after searches).
+const graylogCallsPerTool = 3
+
+var (
+	// blockedNets lists special-use ranges not covered by the net.IP predicates.
+	blockedNets = mustParseCIDRs(
+		"0.0.0.0/8",      // "this network"
+		"100.64.0.0/10",  // CGNAT (also Alibaba Cloud metadata)
+		"192.0.0.0/24",   // IETF protocol assignments
+		"198.18.0.0/15",  // benchmarking
+		"240.0.0.0/4",    // reserved, including broadcast
+		"64:ff9b:1::/48", // local-use NAT64: IPv4 embedding varies, so block it all
+	)
+	// nat64Net is the well-known NAT64 prefix; the IPv4 target is in the last 4 bytes.
+	nat64Net = mustParseCIDRs("64:ff9b::/96")[0]
+)
+
+func mustParseCIDRs(cidrs ...string) []*net.IPNet {
+	nets := make([]*net.IPNet, len(cidrs))
+	for i, cidr := range cidrs {
+		_, n, err := net.ParseCIDR(cidr)
+		if err != nil {
+			panic(err)
+		}
+		nets[i] = n
+	}
+	return nets
 }
 
 type contextKey string
@@ -72,7 +100,7 @@ func main() {
 			Handler:           authMiddleware(cfg, baseClient)(httpSrv),
 			ReadHeaderTimeout: 10 * time.Second,
 			ReadTimeout:       30 * time.Second,
-			WriteTimeout:      60 * time.Second,
+			WriteTimeout:      httpWriteTimeout(cfg.Timeout),
 			IdleTimeout:       120 * time.Second,
 		}
 		if err := srv.ListenAndServe(); err != nil {
@@ -96,6 +124,16 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// httpWriteTimeout returns the HTTP server write timeout for a given Graylog
+// client timeout: long enough for the slowest tool call to finish and respond.
+// A non-positive Graylog timeout means no timeout, so the server gets none either.
+func httpWriteTimeout(graylogTimeout time.Duration) time.Duration {
+	if graylogTimeout <= 0 {
+		return 0
+	}
+	return graylogCallsPerTool*graylogTimeout + 10*time.Second
 }
 
 // writeJSONError writes a JSON error response. The message is JSON-encoded to
@@ -133,6 +171,8 @@ func httpBaseClient(cfg *config.Config) *graylog.Client {
 func authMiddleware(cfg *config.Config, baseClient *graylog.Client) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
+
 			rawGraylogURL := r.Header.Get("X-Graylog-URL")
 			graylogURL := cfg.GraylogURL
 
@@ -229,8 +269,20 @@ func validateGraylogOverrideURL(raw string) error {
 }
 
 func isPrivateOrSpecialIP(ip net.IP) bool {
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() ||
-		ip.IsMulticast() || ip.IsInterfaceLocalMulticast() || cgnatBlock.Contains(ip)
+	if nat64Net.Contains(ip) {
+		// Judge a NAT64 address by the IPv4 address it is translated to.
+		return isPrivateOrSpecialIP(ip.To16()[12:16])
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() ||
+		ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
+		return true
+	}
+	for _, n := range blockedNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // clientFromAuthHeader builds a graylog.Client from an Authorization header value.

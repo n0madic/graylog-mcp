@@ -89,7 +89,7 @@ The Graylog target is chosen in one of two modes:
 | Mode | Server config | `X-Graylog-URL` header | Private/internal Graylog addresses |
 |---|---|---|---|
 | **Pinned** (recommended for shared deployments) | `GRAYLOG_URL` set | Rejected with HTTP 400 | Allowed — the URL is trusted operator config |
-| **Multi-target** | `GRAYLOG_URL` unset | Required on every request | Blocked (SSRF protection: loopback, RFC 1918, link-local, CGNAT, etc. are refused, including via DNS rebinding) |
+| **Multi-target** | `GRAYLOG_URL` unset | Required on every request | Blocked (SSRF protection: loopback, RFC 1918, link-local, CGNAT, NAT64 to such addresses, etc. are refused, including via DNS rebinding) |
 
 ### Shared deployment for a team
 
@@ -217,7 +217,7 @@ Search Graylog logs using Lucene query syntax.
 | `from` | string | No | Absolute start time in ISO 8601 format |
 | `to` | string | No | Absolute end time in ISO 8601 format |
 | `limit` | number | No | Max messages to return (default: 50, max: 10000) |
-| `offset` | number | No | Messages to skip for pagination |
+| `offset` | number | No | Results to skip for pagination: messages, or groups/templates with `deduplicate`/`extract_templates`. Use `next_offset` from the previous response |
 | `fields` | string | No | Comma-separated list of fields to return |
 | `sort` | string | No | Sort order (e.g. `timestamp:desc`) |
 | `deduplicate` | boolean | No | Collapse duplicate messages and show count |
@@ -225,9 +225,13 @@ Search Graylog logs using Lucene query syntax.
 
 > `from` and `to` must be used together. If neither is set, a relative time range is used.
 >
-> When `deduplicate=true`, `limit` is applied to the number of deduplicated groups returned.
+> When `deduplicate=true`, `limit` and `offset` apply to the deduplicated groups returned.
 >
-> `extract_templates` and `deduplicate` are mutually exclusive. When `extract_templates=true`, similar messages are grouped into templates with dynamic parts replaced by `<*>` wildcards (e.g. `"Connection to <*> failed: timeout"`). Returns templates sorted by frequency with counts and sample message IDs.
+> `extract_templates` and `deduplicate` are mutually exclusive. When `extract_templates=true`, similar messages are grouped into templates with dynamic parts replaced by `<*>` wildcards (e.g. `"Connection to <*> failed: timeout"`). Returns templates sorted by frequency with counts and sample message IDs; `limit` and `offset` apply to templates. Template extraction analyzes up to `limit × 3` messages, and every page analyzes the same batch so pages stay consistent — to cover more messages, request a larger `limit` instead of paging.
+>
+> Both grouping modes analyze one batch of up to 10,000 raw messages (`messages_analyzed`). When it covers fewer messages than the total match count, narrow the query or time range to see more groups.
+>
+> Pagination: when `has_more` is true, the response includes `next_offset`. Pass it as `offset` for the next page — it accounts for results dropped by response fitting, so `offset + limit` can skip results.
 
 ### `list_streams`
 
@@ -290,7 +294,9 @@ Response includes `context_incomplete: true` when fewer messages were found than
 
 ### Response fitting
 
-All tools automatically fit responses within a 50,000-byte limit. When a response exceeds this limit, the server progressively truncates message text and reduces message count. A `response_truncated: true` flag is added when any truncation occurs. Use the `fields` parameter to select specific fields and reduce payload size.
+All tools automatically fit responses within a 50,000-byte limit. When a response exceeds this limit, the server progressively truncates message text and reduces message count (`list_streams` and `list_fields` shorten their lists and keep the full `total`). A `response_truncated: true` flag is added when any truncation occurs. Use the `fields` parameter to select specific fields and reduce payload size.
+
+Graylog responses larger than 10 MiB are rejected with an explicit error; reduce `limit` or select specific `fields`.
 
 ## Example prompts
 

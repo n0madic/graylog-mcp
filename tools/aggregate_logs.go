@@ -53,7 +53,7 @@ func aggregateLogsTool() mcp.Tool {
 			mcp.Description("Graylog stream ID to search within"),
 		),
 		mcp.WithNumber("range",
-			mcp.Description("Time range in seconds for relative search (default: 300). Ignored if from/to or timerange_keyword are set."),
+			mcp.Description("Time range in seconds for relative search (default: 300). Ignored if from/to are set."),
 		),
 		mcp.WithString("from",
 			mcp.Description("Start time in ISO8601 format (e.g. '2024-01-15T10:00:00.000Z'). Must be used with 'to'."),

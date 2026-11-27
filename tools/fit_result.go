@@ -12,6 +12,24 @@ type resultAdapter struct {
 	lastResort   func() map[string]any // optional: return metadata-only fallback
 }
 
+// fitListResult fits a result whose payload is a single list under key
+// (list_fields, list_streams) by halving that list. Other keys such as the full
+// "total" count are kept; hint tells the caller how to narrow the list.
+func fitListResult[T any](result map[string]any, key, hint string, maxSize int) (*mcp.CallToolResult, error) {
+	return fitResult(result, maxSize, resultAdapter{
+		truncateMsgs: func(int) {}, // list items have no message bodies
+		reduceMsgs: func() bool {
+			items, ok := result[key].([]T)
+			if !ok || len(items) <= 1 {
+				return false
+			}
+			result[key] = items[:len(items)/2]
+			result["hint"] = hint
+			return true
+		},
+	})
+}
+
 func fitResult(result map[string]any, maxSize int, adapter resultAdapter) (*mcp.CallToolResult, error) {
 	if maxSize <= 0 {
 		return toolSuccess(result), nil

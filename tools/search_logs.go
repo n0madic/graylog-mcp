@@ -32,7 +32,7 @@ func searchLogsTool() mcp.Tool {
 			mcp.Description("Maximum number of messages to return (default: 50, max: 10000)"),
 		),
 		mcp.WithNumber("offset",
-			mcp.Description("Number of messages to skip for pagination (default: 0)"),
+			mcp.Description("Number of results to skip for pagination (default: 0): messages, or groups/templates with deduplicate/extract_templates. For the next page pass 'next_offset' from the previous response."),
 		),
 		mcp.WithString("fields",
 			mcp.Description("Comma-separated list of fields to return (e.g. 'timestamp,source,message,level')"),
@@ -44,7 +44,7 @@ func searchLogsTool() mcp.Tool {
 			mcp.Description("If true, deduplicate similar messages and show count"),
 		),
 		mcp.WithBoolean("extract_templates",
-			mcp.Description("If true, extract log templates using pattern mining (ULP). Groups similar messages and replaces dynamic parts with <*>. Mutually exclusive with 'deduplicate'."),
+			mcp.Description("If true, extract log templates using pattern mining (ULP). Groups similar messages and replaces dynamic parts with <*>. Analyzes up to limit*3 messages; every page (offset) analyzes the same batch, so raise 'limit' to cover more messages. Mutually exclusive with 'deduplicate'."),
 		),
 	)
 }
@@ -68,8 +68,8 @@ func searchLogsHandler(getClient ClientFunc) func(ctx context.Context, request m
 		if err != nil {
 			return toolError(err.Error()), nil
 		}
-		if limit > 10000 {
-			limit = 10000
+		if limit > maxSearchLimit {
+			limit = maxSearchLimit
 		}
 		if limit < 1 {
 			limit = 50
@@ -122,12 +122,19 @@ const dedupFetchMultiplier = 3
 func executeSearch(ctx context.Context, client *graylog.Client, params graylog.SearchParams, deduplicate bool, extractTemplates bool, maxResultSize int) (*mcp.CallToolResult, error) {
 	requestedLimit := params.Limit
 	originalOffset := params.Offset
+	grouped := deduplicate || extractTemplates
 
 	// When deduplicating or extracting templates, fetch from offset=0 so processing
-	// works across the full range. Offset is applied to the results afterwards.
-	if deduplicate || extractTemplates {
+	// works across the full range. Offset is applied to the groups afterwards.
+	if grouped {
 		params.Offset = 0
-		params.Limit = min((originalOffset+requestedLimit)*dedupFetchMultiplier, 10000)
+		fetchFor := originalOffset + requestedLimit
+		if extractTemplates {
+			// Template counts, and so their order, depend on the analyzed batch.
+			// Size it by limit only so every page analyzes the same batch.
+			fetchFor = requestedLimit
+		}
+		params.Limit = min(fetchFor*dedupFetchMultiplier, maxSearchLimit)
 	}
 
 	resp, err := client.Search(ctx, params)
@@ -138,8 +145,6 @@ func executeSearch(ctx context.Context, client *graylog.Client, params graylog.S
 		return toolError("Search failed: " + err.Error()), nil
 	}
 
-	hasMoreFromPagination := originalOffset+requestedLimit < resp.TotalResults
-
 	var fieldList []string
 	if params.Fields != "" {
 		for _, f := range strings.Split(params.Fields, ",") {
@@ -147,63 +152,53 @@ func executeSearch(ctx context.Context, client *graylog.Client, params graylog.S
 		}
 	}
 
-	if extractTemplates && len(resp.Messages) > 0 {
+	if extractTemplates {
 		templates, err := templateizeMessages(resp.Messages)
 		if err != nil {
 			return toolError("Template extraction failed: " + err.Error()), nil
 		}
 		capTemplateMessageIDs(templates, 5)
 
-		totalTemplates := len(templates)
-		hasMore := hasMoreFromPagination || totalTemplates > requestedLimit
-		if len(templates) > requestedLimit {
-			templates = templates[:requestedLimit]
-		}
-
+		// The batch does not grow with offset, so later pages cannot find new templates.
+		page, hasMore := pageGroups(templates, originalOffset, requestedLimit, false)
 		result := map[string]any{
-			"templates":         templates,
+			"templates":         page,
 			"total_results":     resp.TotalResults,
-			"template_count":    totalTemplates,
+			"template_count":    len(templates),
 			"messages_analyzed": len(resp.Messages),
-			"has_more":          hasMore,
+			"limit":             requestedLimit,
+			"offset":            originalOffset,
 		}
+		setPagination(result, originalOffset, len(page), hasMore)
 		return fitTemplateSearchResult(result, maxResultSize)
 	}
 
-	if deduplicate && len(resp.Messages) > 0 {
+	if deduplicate {
 		// Always hash by all fields — fieldList is for output filtering only.
 		dedupResults := dedup.Deduplicate(resp.Messages, nil)
 		uniqueCount := len(dedupResults)
 
-		// Cap message_ids before any fitting (including when max_result_size=0).
+		// Cap message_ids before fitting so the cap holds even when fitting is skipped.
 		dedup.CapMessageIDs(dedupResults, 5)
 
-		// Apply user's original offset to deduplicated results
-		if originalOffset > 0 {
-			if originalOffset < len(dedupResults) {
-				dedupResults = dedupResults[originalOffset:]
-			} else {
-				dedupResults = nil
-			}
-		}
-
-		if len(dedupResults) > requestedLimit {
-			dedupResults = dedupResults[:requestedLimit]
-		}
-		hasMore := hasMoreFromPagination || uniqueCount > originalOffset+len(dedupResults)
-
+		// Groups keep first-occurrence order, so a larger batch on a later page only
+		// appends groups. It can find new ones if Graylog has more messages and the
+		// batch can still grow.
+		canFetchMore := len(resp.Messages) < resp.TotalResults && params.Limit < maxSearchLimit
+		page, hasMore := pageGroups(dedupResults, originalOffset, requestedLimit, canFetchMore)
 		if len(fieldList) > 0 {
-			filterDedupResultFields(dedupResults, fieldList)
+			filterDedupResultFields(page, fieldList)
 		}
 
 		result := map[string]any{
-			"deduplicated":      dedupResults,
+			"deduplicated":      page,
 			"total_raw_results": resp.TotalResults,
 			"unique_in_batch":   uniqueCount,
+			"messages_analyzed": len(resp.Messages),
 			"limit":             requestedLimit,
 			"offset":            originalOffset,
-			"has_more":          hasMore,
 		}
+		setPagination(result, originalOffset, len(page), hasMore)
 		return fitSearchResult(result, maxResultSize, true)
 	}
 
@@ -218,10 +213,11 @@ func executeSearch(ctx context.Context, client *graylog.Client, params graylog.S
 	result := map[string]any{
 		"messages":      messages,
 		"total_results": resp.TotalResults,
-		"limit":         params.Limit,
-		"offset":        params.Offset,
-		"has_more":      hasMoreFromPagination,
+		"limit":         requestedLimit,
+		"offset":        originalOffset,
 	}
+	hasMore := len(messages) > 0 && originalOffset+len(messages) < resp.TotalResults
+	setPagination(result, originalOffset, len(messages), hasMore)
 
 	return fitSearchResult(result, maxResultSize, false)
 }
@@ -237,11 +233,9 @@ func fitSearchResult(result map[string]any, maxSize int, isDedup bool) (*mcp.Cal
 				return false
 			}
 			newCount := count / 2
-			if newCount < 1 {
-				newCount = 1
-			}
 			reduceMessagesInResult(result, newCount, isDedup)
-			result["has_more"] = true
+			offset, _ := result["offset"].(int)
+			setPagination(result, offset, newCount, true)
 			return true
 		},
 		lastResort: func() map[string]any {
@@ -255,7 +249,7 @@ func fitSearchResult(result map[string]any, maxSize int, isDedup bool) (*mcp.Cal
 				"offset":             result["offset"],
 				"has_more":           true,
 				"response_truncated": true,
-				"error":              "Response too large even after truncation. Use 'fields' parameter to select specific fields or 'truncate_message' to limit message size.",
+				"error":              "Response too large even after truncation. Use 'fields' parameter to select specific fields or reduce 'limit'.",
 			}
 			if isDedup {
 				metadata["unique_in_batch"] = result["unique_in_batch"]

@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -54,6 +57,7 @@ func TestValidateGraylogOverrideURL(t *testing.T) {
 		{name: "ipv6 loopback", input: "http://[::1]", wantErr: true},
 		{name: "ipv6 private", input: "http://[fd00::1]", wantErr: true},
 		{name: "cgnat", input: "http://100.100.1.1", wantErr: true},
+		{name: "nat64 metadata", input: "http://[64:ff9b::a9fe:a9fe]", wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -63,6 +67,77 @@ func TestValidateGraylogOverrideURL(t *testing.T) {
 				t.Errorf("validateGraylogOverrideURL(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// Regression: NAT64 (64:ff9b::/96) addresses and several special-use IPv4
+// ranges passed the SSRF check; 64:ff9b::a9fe:a9fe reaches 169.254.169.254
+// on hosts with NAT64.
+func TestIsPrivateOrSpecialIP(t *testing.T) {
+	tests := []struct {
+		ip   string
+		want bool
+	}{
+		{"8.8.8.8", false},
+		{"2001:4860:4860::8888", false},
+		{"64:ff9b::808:808", false}, // NAT64 to a public address
+		{"64:ff9b::a9fe:a9fe", true},
+		{"64:ff9b::a00:1", true},
+		{"64:ff9b:1::1", true},
+		{"::ffff:10.0.0.1", true},
+		{"100.64.0.1", true},
+		{"0.1.2.3", true},
+		{"192.0.0.8", true},
+		{"198.18.0.1", true},
+		{"240.0.0.1", true},
+		{"255.255.255.255", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.ip, func(t *testing.T) {
+			ip := net.ParseIP(tt.ip)
+			if ip == nil {
+				t.Fatalf("invalid test IP %q", tt.ip)
+			}
+			if got := isPrivateOrSpecialIP(ip); got != tt.want {
+				t.Fatalf("isPrivateOrSpecialIP(%s) = %v, want %v", tt.ip, got, tt.want)
+			}
+		})
+	}
+}
+
+// Regression: mcp-go reads the whole request body into memory and the
+// middleware accepts any bearer token, so unauthenticated clients could
+// exhaust memory with huge bodies.
+func TestAuthMiddlewareLimitsRequestBody(t *testing.T) {
+	cfg := &config.Config{GraylogURL: "https://graylog.example.com"}
+	var readErr error
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, readErr = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	handler := authMiddleware(cfg, httpBaseClient(cfg))(next)
+
+	body := strings.NewReader(strings.Repeat("x", maxRequestBodySize+1))
+	req := httptest.NewRequest(http.MethodPost, "/mcp", body)
+	req.Header.Set("Authorization", "Bearer token")
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	var maxErr *http.MaxBytesError
+	if !errors.As(readErr, &maxErr) {
+		t.Fatalf("expected *http.MaxBytesError reading an oversized body, got %v", readErr)
+	}
+}
+
+// Regression: WriteTimeout was a fixed 60s while get_log_context makes three
+// sequential Graylog calls, each bounded only by GRAYLOG_TIMEOUT.
+func TestHTTPWriteTimeoutCoversSequentialGraylogCalls(t *testing.T) {
+	for _, timeout := range []time.Duration{30 * time.Second, 2 * time.Minute} {
+		if got := httpWriteTimeout(timeout); got <= graylogCallsPerTool*timeout {
+			t.Errorf("httpWriteTimeout(%v) = %v, want > %v", timeout, got, graylogCallsPerTool*timeout)
+		}
+	}
+	if got := httpWriteTimeout(0); got != 0 {
+		t.Errorf("httpWriteTimeout(0) = %v, want 0 (no timeout)", got)
 	}
 }
 
