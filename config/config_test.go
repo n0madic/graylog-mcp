@@ -86,3 +86,22 @@ func TestLoad_ValidTLSSkipVerify(t *testing.T) {
 		flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
 	}
 }
+
+// Regression: GRAYLOG_TIMEOUT=0 in http transport left the HTTP server without a
+// write timeout, so clients that never read responses held connections forever.
+func TestLoad_HTTPTransportRejectsNonPositiveTimeout(t *testing.T) {
+	for _, timeout := range []string{"0s", "-5s"} {
+		setupConfigTest(t)
+		t.Setenv("GRAYLOG_MCP_TRANSPORT", "http")
+		t.Setenv("GRAYLOG_URL", "")
+		t.Setenv("GRAYLOG_TOKEN", "")
+		t.Setenv("GRAYLOG_USERNAME", "")
+		t.Setenv("GRAYLOG_PASSWORD", "")
+		t.Setenv("GRAYLOG_TLS_SKIP_VERIFY", "")
+		t.Setenv("GRAYLOG_TIMEOUT", timeout)
+
+		if _, err := config.Load(); err == nil {
+			t.Errorf("GRAYLOG_TIMEOUT=%s: expected an error in http transport", timeout)
+		}
+	}
+}

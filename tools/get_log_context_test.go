@@ -15,8 +15,15 @@ import (
 )
 
 type contextSearchCall struct {
-	Limit int
-	Order string
+	Limit     int
+	Offset    int
+	Order     string
+	TimeRange struct {
+		Type  string `json:"type"`
+		Range int    `json:"range"`
+		From  string `json:"from"`
+		To    string `json:"to"`
+	}
 }
 
 func TestGetLogContextDedupUsesOverfetchAndRemovesOverlap(t *testing.T) {
@@ -387,9 +394,11 @@ func TestGetLogContextRejectsTargetWithoutTimestamp(t *testing.T) {
 func parseContextSearchCall(r *http.Request) (contextSearchCall, error) {
 	var req struct {
 		Queries []struct {
+			TimeRange   json.RawMessage `json:"timerange"`
 			SearchTypes []struct {
-				Limit int `json:"limit"`
-				Sort  []struct {
+				Limit  int `json:"limit"`
+				Offset int `json:"offset"`
+				Sort   []struct {
 					Order string `json:"order"`
 				} `json:"sort"`
 			} `json:"search_types"`
@@ -403,9 +412,15 @@ func parseContextSearchCall(r *http.Request) (contextSearchCall, error) {
 	if len(req.Queries) == 0 || len(req.Queries[0].SearchTypes) == 0 {
 		return call, nil
 	}
+	if len(req.Queries[0].TimeRange) > 0 {
+		if err := json.Unmarshal(req.Queries[0].TimeRange, &call.TimeRange); err != nil {
+			return contextSearchCall{}, err
+		}
+	}
 
 	st := req.Queries[0].SearchTypes[0]
 	call.Limit = st.Limit
+	call.Offset = st.Offset
 	if len(st.Sort) > 0 {
 		call.Order = st.Sort[0].Order
 	}

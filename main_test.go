@@ -14,6 +14,7 @@ import (
 
 	"github.com/n0madic/graylog-mcp/config"
 	"github.com/n0madic/graylog-mcp/graylog"
+	"github.com/n0madic/graylog-mcp/tools"
 )
 
 func TestValidateGraylogURL(t *testing.T) {
@@ -128,16 +129,23 @@ func TestAuthMiddlewareLimitsRequestBody(t *testing.T) {
 	}
 }
 
-// Regression: WriteTimeout was a fixed 60s while get_log_context makes three
+// Regression: WriteTimeout was a fixed 60s while one tool call makes several
 // sequential Graylog calls, each bounded only by GRAYLOG_TIMEOUT.
 func TestHTTPWriteTimeoutCoversSequentialGraylogCalls(t *testing.T) {
 	for _, timeout := range []time.Duration{30 * time.Second, 2 * time.Minute} {
-		if got := httpWriteTimeout(timeout); got <= graylogCallsPerTool*timeout {
-			t.Errorf("httpWriteTimeout(%v) = %v, want > %v", timeout, got, graylogCallsPerTool*timeout)
+		if got := httpWriteTimeout(timeout); got <= tools.MaxGraylogCallsPerTool*timeout {
+			t.Errorf("httpWriteTimeout(%v) = %v, want > %v", timeout, got, tools.MaxGraylogCallsPerTool*timeout)
 		}
 	}
-	if got := httpWriteTimeout(0); got != 0 {
-		t.Errorf("httpWriteTimeout(0) = %v, want 0 (no timeout)", got)
+}
+
+// Regression: a non-positive GRAYLOG_TIMEOUT disabled the write timeout, so
+// clients that never read responses held connections and goroutines forever.
+func TestHTTPWriteTimeoutAlwaysFinite(t *testing.T) {
+	for _, timeout := range []time.Duration{0, -time.Hour} {
+		if got := httpWriteTimeout(timeout); got <= 0 {
+			t.Errorf("httpWriteTimeout(%v) = %v, want a positive timeout", timeout, got)
+		}
 	}
 }
 

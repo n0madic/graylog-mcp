@@ -20,6 +20,11 @@ type TemplateResult struct {
 // empty lines, which would break the line → message mapping.
 const emptyMessagePlaceholder = "<empty message>"
 
+// maxTemplateLineBytes caps each line fed to ULP: its line scanner fails on lines
+// over 1 MiB, which would fail the whole batch. Templates are truncated far
+// below this for the response anyway.
+const maxTemplateLineBytes = 64 << 10
+
 // templateizeMessages extracts log templates from messages using ULP pattern mining.
 // It returns templates sorted by count (most frequent first).
 func templateizeMessages(messages []graylog.MessageWrapper) ([]TemplateResult, error) {
@@ -37,7 +42,7 @@ func templateizeMessages(messages []graylog.MessageWrapper) ([]TemplateResult, e
 		if line == "" {
 			line = emptyMessagePlaceholder
 		}
-		lines[i] = line
+		lines[i] = truncateString(line, maxTemplateLineBytes)
 		messageIDs[i] = mw.Message.ID
 	}
 
@@ -118,15 +123,17 @@ func fitTemplateSearchResult(result map[string]any, maxSize int) (*mcp.CallToolR
 			return true
 		},
 		lastResort: func() map[string]any {
-			return map[string]any{
-				"total_results":      result["total_results"],
-				"template_count":     result["template_count"],
-				"limit":              result["limit"],
-				"offset":             result["offset"],
-				"has_more":           true,
+			// Reached with a single oversized template left at offset: next_offset
+			// skips it. has_more is true if halving dropped templates after it.
+			metadata := map[string]any{
 				"response_truncated": true,
-				"error":              "Response too large even after truncation. Narrow the query or reduce 'limit'.",
+				"error":              "Response too large even after truncation: the template at 'offset' was not returned. Narrow the query, or continue from 'next_offset' (when present) to skip it.",
 			}
+			copyPresent(metadata, result, "total_results", "template_count", "messages_analyzed", "batch_size_capped", "limit", "offset", "from", "to")
+			offset, _ := result["offset"].(int)
+			hasMore, _ := result["has_more"].(bool)
+			setPagination(metadata, offset, 1, hasMore)
+			return metadata
 		},
 	}
 

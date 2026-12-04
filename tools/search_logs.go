@@ -2,7 +2,10 @@ package tools
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/n0madic/graylog-mcp/dedup"
@@ -32,7 +35,7 @@ func searchLogsTool() mcp.Tool {
 			mcp.Description("Maximum number of messages to return (default: 50, max: 10000)"),
 		),
 		mcp.WithNumber("offset",
-			mcp.Description("Number of results to skip for pagination (default: 0): messages, or groups/templates with deduplicate/extract_templates. For the next page pass 'next_offset' from the previous response."),
+			mcp.Description("Number of results to skip for pagination (default: 0): messages, or groups/templates with deduplicate/extract_templates. For the next page pass 'next_offset' together with 'from'/'to' from the previous response, so every page searches the same time window. Without deduplicate/extract_templates, offset+limit cannot exceed 10000."),
 		),
 		mcp.WithString("fields",
 			mcp.Description("Comma-separated list of fields to return (e.g. 'timestamp,source,message,level')"),
@@ -119,10 +122,42 @@ func searchLogsHandler(getClient ClientFunc) func(ctx context.Context, request m
 // unique results despite duplicate messages in the stream.
 const dedupFetchMultiplier = 3
 
+// maxBatchShrinks bounds the retries of a grouped search whose batch exceeded
+// Graylog's response size cap; each retry asks for a quarter of the messages.
+const maxBatchShrinks = 2
+
+// dedupGraylogCalls is the most Graylog requests one dedup search makes: the
+// first batch, then the largest batch with every shrink.
+const dedupGraylogCalls = 2 + maxBatchShrinks
+
+// graylogTimeLayout is the ISO 8601 form Graylog accepts in absolute time ranges.
+const graylogTimeLayout = "2006-01-02T15:04:05.000Z07:00"
+
+// Hints for a Graylog response over the client's size cap.
+const (
+	plainSizeHint   = "reduce 'limit' or select specific 'fields'"
+	groupedSizeHint = "narrow the query or time range"
+)
+
 func executeSearch(ctx context.Context, client *graylog.Client, params graylog.SearchParams, deduplicate bool, extractTemplates bool, maxResultSize int) (*mcp.CallToolResult, error) {
+	grouped := deduplicate || extractTemplates
+	if !grouped {
+		// Elasticsearch serves only the first maxSearchLimit results of a query.
+		if params.Offset >= maxSearchLimit {
+			return toolError(fmt.Sprintf("'offset' must be below %d: Graylog returns only the first %d results of a query; narrow the query or time range", maxSearchLimit, maxSearchLimit)), nil
+		}
+		params.Limit = min(params.Limit, maxSearchLimit-params.Offset)
+	}
 	requestedLimit := params.Limit
 	originalOffset := params.Offset
-	grouped := deduplicate || extractTemplates
+	pinTimeRange(&params, time.Now())
+
+	var fieldList []string
+	if params.Fields != "" {
+		for _, f := range strings.Split(params.Fields, ",") {
+			fieldList = append(fieldList, strings.TrimSpace(f))
+		}
+	}
 
 	// When deduplicating or extracting templates, fetch from offset=0 so processing
 	// works across the full range. Offset is applied to the groups afterwards.
@@ -137,22 +172,11 @@ func executeSearch(ctx context.Context, client *graylog.Client, params graylog.S
 		params.Limit = min(fetchFor*dedupFetchMultiplier, maxSearchLimit)
 	}
 
-	resp, err := client.Search(ctx, params)
-	if err != nil {
-		if apiErr, ok := err.(*graylog.APIError); ok {
-			return toolError(apiErr.Error()), nil
-		}
-		return toolError("Search failed: " + err.Error()), nil
-	}
-
-	var fieldList []string
-	if params.Fields != "" {
-		for _, f := range strings.Split(params.Fields, ",") {
-			fieldList = append(fieldList, strings.TrimSpace(f))
-		}
-	}
-
 	if extractTemplates {
+		resp, capped, err := fetchBatch(ctx, client, params)
+		if err != nil {
+			return searchFailure(err, "reduce 'limit' or "+groupedSizeHint), nil
+		}
 		templates, err := templateizeMessages(resp.Messages)
 		if err != nil {
 			return toolError("Template extraction failed: " + err.Error()), nil
@@ -168,23 +192,50 @@ func executeSearch(ctx context.Context, client *graylog.Client, params graylog.S
 			"messages_analyzed": len(resp.Messages),
 			"limit":             requestedLimit,
 			"offset":            originalOffset,
+			"from":              params.From,
+			"to":                params.To,
+		}
+		if capped {
+			result["batch_size_capped"] = true
 		}
 		setPagination(result, originalOffset, len(page), hasMore)
 		return fitTemplateSearchResult(result, maxResultSize)
 	}
 
 	if deduplicate {
+		resp, capped, err := fetchBatch(ctx, client, params)
+		if err != nil {
+			return searchFailure(err, groupedSizeHint), nil
+		}
 		// Always hash by all fields — fieldList is for output filtering only.
 		dedupResults := dedup.Deduplicate(resp.Messages, nil)
+
+		// Groups keep first-occurrence order, so a larger batch only appends groups.
+		// It can find new ones if Graylog has more messages and the batch can grow.
+		canFetchMore := !capped && len(resp.Messages) < resp.TotalResults && params.Limit < maxSearchLimit
+		if canFetchMore && len(dedupResults) < originalOffset+requestedLimit {
+			// Too few groups for this page: retry once with the largest batch, so
+			// has_more=false means no reachable message holds a new group.
+			params.Limit = maxSearchLimit
+			bigger, biggerCapped, err := fetchBatch(ctx, client, params)
+			switch {
+			case errors.Is(err, graylog.ErrResponseTooLarge):
+				capped = true // no larger batch fits: keep the first one
+			case err != nil:
+				return searchFailure(err, groupedSizeHint), nil
+			case len(bigger.Messages) > len(resp.Messages):
+				resp, capped = bigger, biggerCapped
+				dedupResults = dedup.Deduplicate(resp.Messages, nil)
+			default:
+				capped = biggerCapped
+			}
+			canFetchMore = false
+		}
 		uniqueCount := len(dedupResults)
 
 		// Cap message_ids before fitting so the cap holds even when fitting is skipped.
 		dedup.CapMessageIDs(dedupResults, 5)
 
-		// Groups keep first-occurrence order, so a larger batch on a later page only
-		// appends groups. It can find new ones if Graylog has more messages and the
-		// batch can still grow.
-		canFetchMore := len(resp.Messages) < resp.TotalResults && params.Limit < maxSearchLimit
 		page, hasMore := pageGroups(dedupResults, originalOffset, requestedLimit, canFetchMore)
 		if len(fieldList) > 0 {
 			filterDedupResultFields(page, fieldList)
@@ -197,9 +248,19 @@ func executeSearch(ctx context.Context, client *graylog.Client, params graylog.S
 			"messages_analyzed": len(resp.Messages),
 			"limit":             requestedLimit,
 			"offset":            originalOffset,
+			"from":              params.From,
+			"to":                params.To,
+		}
+		if capped {
+			result["batch_size_capped"] = true
 		}
 		setPagination(result, originalOffset, len(page), hasMore)
 		return fitSearchResult(result, maxResultSize, true)
+	}
+
+	resp, err := client.Search(ctx, params)
+	if err != nil {
+		return searchFailure(err, plainSizeHint), nil
 	}
 
 	messages := make([]map[string]any, len(resp.Messages))
@@ -215,11 +276,53 @@ func executeSearch(ctx context.Context, client *graylog.Client, params graylog.S
 		"total_results": resp.TotalResults,
 		"limit":         requestedLimit,
 		"offset":        originalOffset,
+		"from":          params.From,
+		"to":            params.To,
 	}
-	hasMore := len(messages) > 0 && originalOffset+len(messages) < resp.TotalResults
+	// Results past the result window exist but cannot be paged to.
+	hasMore := len(messages) > 0 && originalOffset+len(messages) < min(resp.TotalResults, maxSearchLimit)
 	setPagination(result, originalOffset, len(messages), hasMore)
 
 	return fitSearchResult(result, maxResultSize, false)
+}
+
+// pinTimeRange replaces a relative range with the absolute window it covers at
+// now. Every Graylog request of the call then searches the same messages, and
+// the caller can pass the returned from/to back to page through that window.
+func pinTimeRange(params *graylog.SearchParams, now time.Time) {
+	if params.From != "" && params.To != "" {
+		return
+	}
+	rangeSeconds := params.Range
+	if rangeSeconds <= 0 {
+		rangeSeconds = graylog.DefaultRelativeRange
+	}
+	now = now.UTC()
+	params.From = now.Add(-time.Duration(rangeSeconds) * time.Second).Format(graylogTimeLayout)
+	params.To = now.Format(graylogTimeLayout)
+	params.Range = 0
+}
+
+// fetchBatch runs the search of a grouped mode. When Graylog's response is over
+// the client's size cap, it retries with a quarter of the batch, at most
+// maxBatchShrinks times; capped reports a batch smaller than requested.
+func fetchBatch(ctx context.Context, client *graylog.Client, params graylog.SearchParams) (resp *graylog.SearchResponse, capped bool, err error) {
+	for shrinks := 0; ; shrinks++ {
+		resp, err = client.Search(ctx, params)
+		if !errors.Is(err, graylog.ErrResponseTooLarge) || shrinks == maxBatchShrinks || params.Limit < 4 {
+			return resp, shrinks > 0, err
+		}
+		params.Limit /= 4
+	}
+}
+
+// searchFailure turns a failed search into a tool error; sizeHint says how to
+// shrink a response over the client's size cap.
+func searchFailure(err error, sizeHint string) *mcp.CallToolResult {
+	if apiErr, ok := err.(*graylog.APIError); ok {
+		return toolError(apiErr.Error())
+	}
+	return toolError("Search failed: " + withSizeHint(err, sizeHint))
 }
 
 func fitSearchResult(result map[string]any, maxSize int, isDedup bool) (*mcp.CallToolResult, error) {
@@ -239,21 +342,16 @@ func fitSearchResult(result map[string]any, maxSize int, isDedup bool) (*mcp.Cal
 			return true
 		},
 		lastResort: func() map[string]any {
-			totalKey := "total_results"
-			if isDedup {
-				totalKey = "total_raw_results"
-			}
+			// Reached with a single oversized result left at offset: next_offset
+			// skips it. has_more is true if halving dropped results after it.
 			metadata := map[string]any{
-				totalKey:             result[totalKey],
-				"limit":              result["limit"],
-				"offset":             result["offset"],
-				"has_more":           true,
 				"response_truncated": true,
-				"error":              "Response too large even after truncation. Use 'fields' parameter to select specific fields or reduce 'limit'.",
+				"error":              "Response too large even after truncation: the result at 'offset' was not returned. Use 'fields' to select specific fields, or continue from 'next_offset' (when present) to skip it.",
 			}
-			if isDedup {
-				metadata["unique_in_batch"] = result["unique_in_batch"]
-			}
+			copyPresent(metadata, result, "total_results", "total_raw_results", "unique_in_batch", "messages_analyzed", "batch_size_capped", "limit", "offset", "from", "to")
+			offset, _ := result["offset"].(int)
+			hasMore, _ := result["has_more"].(bool)
+			setPagination(metadata, offset, 1, hasMore)
 			return metadata
 		},
 	}

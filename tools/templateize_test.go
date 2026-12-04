@@ -2,6 +2,7 @@ package tools
 
 import (
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -130,5 +131,28 @@ func TestCapTemplateMessageIDs(t *testing.T) {
 	}
 	if len(results[1].MessageIDs) != 2 {
 		t.Fatalf("expected 2 message IDs (unchanged), got %d", len(results[1].MessageIDs))
+	}
+}
+
+// Regression: go-ulp scans lines with a 1 MiB limit, so one huge message failed
+// template extraction for the whole batch.
+func TestTemplateizeMessagesHandlesHugeMessage(t *testing.T) {
+	messages := []graylog.MessageWrapper{
+		{Message: graylog.Message{ID: "huge", Message: "stack trace " + strings.Repeat("x", 3<<19)}},
+		{Message: graylog.Message{ID: "small", Message: "User admin logged in"}},
+	}
+
+	results, err := templateizeMessages(messages)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var ids []string
+	for _, r := range results {
+		ids = append(ids, r.MessageIDs...)
+	}
+	sort.Strings(ids)
+	if !reflect.DeepEqual(ids, []string{"huge", "small"}) {
+		t.Fatalf("expected both messages in templates, got %#v", ids)
 	}
 }

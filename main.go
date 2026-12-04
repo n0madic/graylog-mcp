@@ -22,10 +22,6 @@ import (
 // memory, and authMiddleware accepts any bearer token without verifying it.
 const maxRequestBodySize = 1 << 20
 
-// graylogCallsPerTool is the largest number of sequential Graylog requests one
-// tool call makes (get_log_context: target message, before and after searches).
-const graylogCallsPerTool = 3
-
 var (
 	// blockedNets lists special-use ranges not covered by the net.IP predicates.
 	blockedNets = mustParseCIDRs(
@@ -128,12 +124,11 @@ func main() {
 
 // httpWriteTimeout returns the HTTP server write timeout for a given Graylog
 // client timeout: long enough for the slowest tool call to finish and respond.
-// A non-positive Graylog timeout means no timeout, so the server gets none either.
+// It is always positive: the write timeout also stops clients that never read
+// their responses from holding connections forever (config.Load rejects a
+// non-positive timeout in http transport).
 func httpWriteTimeout(graylogTimeout time.Duration) time.Duration {
-	if graylogTimeout <= 0 {
-		return 0
-	}
-	return graylogCallsPerTool*graylogTimeout + 10*time.Second
+	return max(tools.MaxGraylogCallsPerTool*graylogTimeout, 0) + 10*time.Second
 }
 
 // writeJSONError writes a JSON error response. The message is JSON-encoded to

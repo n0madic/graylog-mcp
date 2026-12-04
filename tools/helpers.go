@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"unicode/utf8"
@@ -15,8 +16,30 @@ import (
 const defaultMaxResultSize = 50000
 
 // maxSearchLimit is Elasticsearch's max result window: the largest number of
-// messages a single Graylog search can return.
+// messages a single Graylog search can return, and the largest offset+limit.
 const maxSearchLimit = 10000
+
+// MaxGraylogCallsPerTool is the largest number of sequential Graylog requests a
+// single tool call makes; the HTTP server's write timeout is sized from it.
+const MaxGraylogCallsPerTool = max(contextGraylogCalls, dedupGraylogCalls)
+
+// withSizeHint returns err's message, followed by hint when err is
+// graylog.ErrResponseTooLarge: only the tool knows which parameters shrink the response.
+func withSizeHint(err error, hint string) string {
+	if errors.Is(err, graylog.ErrResponseTooLarge) {
+		return err.Error() + "; " + hint
+	}
+	return err.Error()
+}
+
+// copyPresent copies the keys that exist in src into dst.
+func copyPresent(dst, src map[string]any, keys ...string) {
+	for _, k := range keys {
+		if v, ok := src[k]; ok {
+			dst[k] = v
+		}
+	}
+}
 
 // setPagination records has_more and, when another page exists, next_offset —
 // the offset to request next. next_offset accounts for results dropped by size

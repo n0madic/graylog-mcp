@@ -59,7 +59,7 @@ The server is configured via environment variables or CLI flags. CLI flags take 
 | `GRAYLOG_PASSWORD` | `--password` | If no token | - | Password for Basic Auth |
 | `GRAYLOG_TOKEN` | `--token` | If no credentials | - | API access token |
 | `GRAYLOG_TLS_SKIP_VERIFY` | `--tls-skip-verify` | No | `false` | Skip TLS certificate verification |
-| `GRAYLOG_TIMEOUT` | `--timeout` | No | `30s` | HTTP request timeout |
+| `GRAYLOG_TIMEOUT` | `--timeout` | No | `30s` | HTTP request timeout (must be positive in http transport: it also sizes the server's write timeout) |
 | `GRAYLOG_MCP_TRANSPORT` | `--transport` | No | `stdio` | Transport: `stdio` or `http` |
 | `GRAYLOG_MCP_HTTP_BIND` | `--bind` | No | `0.0.0.0:8090` | HTTP listen address (http transport only) |
 
@@ -217,21 +217,23 @@ Search Graylog logs using Lucene query syntax.
 | `from` | string | No | Absolute start time in ISO 8601 format |
 | `to` | string | No | Absolute end time in ISO 8601 format |
 | `limit` | number | No | Max messages to return (default: 50, max: 10000) |
-| `offset` | number | No | Results to skip for pagination: messages, or groups/templates with `deduplicate`/`extract_templates`. Use `next_offset` from the previous response |
+| `offset` | number | No | Results to skip for pagination: messages, or groups/templates with `deduplicate`/`extract_templates`. Use `next_offset`, `from` and `to` from the previous response |
 | `fields` | string | No | Comma-separated list of fields to return |
 | `sort` | string | No | Sort order (e.g. `timestamp:desc`) |
 | `deduplicate` | boolean | No | Collapse duplicate messages and show count |
 | `extract_templates` | boolean | No | Extract log templates using ULP pattern mining |
 
-> `from` and `to` must be used together. If neither is set, a relative time range is used.
+> `from` and `to` must be used together. If neither is set, the relative `range` is turned into an absolute window ending now (by the MCP server's clock). Every response includes the `from`/`to` that were searched.
 >
-> When `deduplicate=true`, `limit` and `offset` apply to the deduplicated groups returned.
+> Without `deduplicate`/`extract_templates`, `offset + limit` cannot exceed 10,000 (Elasticsearch's result window): `limit` is shortened to fit, and an `offset` of 10,000 or more is an error. Narrow the query or time range to reach later results.
+>
+> When `deduplicate=true`, `limit` and `offset` apply to the deduplicated groups returned. Dedup analyzes `(offset + limit) × 3` messages; if they hold too few groups for the page, it retries once with up to 10,000 messages, so `has_more=false` means no reachable message holds a new group.
 >
 > `extract_templates` and `deduplicate` are mutually exclusive. When `extract_templates=true`, similar messages are grouped into templates with dynamic parts replaced by `<*>` wildcards (e.g. `"Connection to <*> failed: timeout"`). Returns templates sorted by frequency with counts and sample message IDs; `limit` and `offset` apply to templates. Template extraction analyzes up to `limit × 3` messages, and every page analyzes the same batch so pages stay consistent — to cover more messages, request a larger `limit` instead of paging.
 >
-> Both grouping modes analyze one batch of up to 10,000 raw messages (`messages_analyzed`). When it covers fewer messages than the total match count, narrow the query or time range to see more groups.
+> Both grouping modes analyze one batch of up to 10,000 raw messages (`messages_analyzed`). When it covers fewer messages than the total match count, narrow the query or time range to see more groups. When the batch would exceed Graylog's 10 MiB response cap, it is shrunk to fit and the response includes `batch_size_capped: true`.
 >
-> Pagination: when `has_more` is true, the response includes `next_offset`. Pass it as `offset` for the next page — it accounts for results dropped by response fitting, so `offset + limit` can skip results.
+> Pagination: when `has_more` is true, the response includes `next_offset`. Pass it as `offset`, together with the `from`/`to` of the response, for the next page — `next_offset` accounts for results dropped by response fitting, so `offset + limit` can skip results, and the fixed window keeps pages from shifting as new logs arrive.
 
 ### `list_streams`
 
@@ -294,9 +296,9 @@ Response includes `context_incomplete: true` when fewer messages were found than
 
 ### Response fitting
 
-All tools automatically fit responses within a 50,000-byte limit. When a response exceeds this limit, the server progressively truncates message text and reduces message count (`list_streams` and `list_fields` shorten their lists and keep the full `total`). A `response_truncated: true` flag is added when any truncation occurs. Use the `fields` parameter to select specific fields and reduce payload size.
+All tools automatically fit responses within a 50,000-byte limit. When a response exceeds this limit, the server progressively truncates message text and reduces message count (`list_streams` and `list_fields` shorten their lists and keep the full `total`). A `response_truncated: true` flag is added when any truncation occurs. Use the `fields` parameter to select specific fields and reduce payload size. If a single search result is too large even then, the response carries only metadata and an `error`, and `next_offset` (when `has_more` is true) skips that result.
 
-Graylog responses larger than 10 MiB are rejected with an explicit error; reduce `limit` or select specific `fields`.
+Graylog responses larger than 10 MiB are rejected with an explicit error that says which parameters to reduce, except in the grouping modes of `search_logs`, which shrink their batch instead.
 
 ## Example prompts
 

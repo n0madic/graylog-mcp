@@ -11,6 +11,10 @@ import (
 const (
 	contextOverfetchMultiplier  = 3
 	contextMaxFetchLimitPerSide = 1501
+	// contextGraylogCalls is the number of sequential Graylog requests one call
+	// makes: the target message, then the before and after searches.
+	contextGraylogCalls = 3
+	contextSizeHint     = "reduce 'before'/'after' or select specific 'fields'"
 )
 
 func getLogContextTool() mcp.Tool {
@@ -117,7 +121,7 @@ func getLogContextHandler(getClient ClientFunc) func(ctx context.Context, reques
 			}
 			beforeResp, err := c.Search(ctx, beforeParams)
 			if err != nil {
-				result["before_error"] = err.Error()
+				result["before_error"] = withSizeHint(err, contextSizeHint)
 			} else {
 				messagesBefore = filterOutContextMessageID(beforeResp.Messages, messageID)
 			}
@@ -146,7 +150,7 @@ func getLogContextHandler(getClient ClientFunc) func(ctx context.Context, reques
 			}
 			afterResp, err := c.Search(ctx, afterParams)
 			if err != nil {
-				result["after_error"] = err.Error()
+				result["after_error"] = withSizeHint(err, contextSizeHint)
 			} else {
 				messagesAfter = filterOutContextMessageID(afterResp.Messages, messageID)
 			}

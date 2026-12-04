@@ -41,7 +41,7 @@ func listStreamsHandler(getClient ClientFunc) func(ctx context.Context, request 
 			IndexSetID  string `json:"index_set_id"`
 		}
 
-		var streams []streamOutput
+		streams := make([]streamOutput, 0) // serialize as [] rather than null
 		for _, s := range resp.Streams {
 			if s.Disabled {
 				continue

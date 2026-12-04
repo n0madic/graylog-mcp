@@ -72,6 +72,12 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("invalid transport %q: must be \"stdio\" or \"http\"", cfg.Transport)
 	}
 
+	// In http transport the timeout also sizes the HTTP server's write timeout,
+	// which must stay finite.
+	if cfg.Transport == "http" && cfg.Timeout <= 0 {
+		return nil, fmt.Errorf("GRAYLOG_TIMEOUT must be positive in http transport, got %s", cfg.Timeout)
+	}
+
 	// In http transport, GRAYLOG_URL can be omitted and supplied per-request via X-Graylog-URL header.
 	if cfg.GraylogURL == "" && cfg.Transport == "stdio" {
 		return nil, fmt.Errorf("GRAYLOG_URL is required (env or --url flag)")

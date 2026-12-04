@@ -14,7 +14,8 @@ type resultAdapter struct {
 
 // fitListResult fits a result whose payload is a single list under key
 // (list_fields, list_streams) by halving that list. Other keys such as the full
-// "total" count are kept; hint tells the caller how to narrow the list.
+// "total" count are kept; hint tells the caller how to narrow the list. If even
+// one item is too large, the list is returned empty.
 func fitListResult[T any](result map[string]any, key, hint string, maxSize int) (*mcp.CallToolResult, error) {
 	return fitResult(result, maxSize, resultAdapter{
 		truncateMsgs: func(int) {}, // list items have no message bodies
@@ -26,6 +27,15 @@ func fitListResult[T any](result map[string]any, key, hint string, maxSize int) 
 			result[key] = items[:len(items)/2]
 			result["hint"] = hint
 			return true
+		},
+		lastResort: func() map[string]any {
+			return map[string]any{
+				key:                  []T{},
+				"total":              result["total"],
+				"hint":               hint,
+				"response_truncated": true,
+				"error":              "Even a single item exceeds the response size limit.",
+			}
 		},
 	})
 }

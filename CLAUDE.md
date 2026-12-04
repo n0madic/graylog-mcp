@@ -44,9 +44,9 @@ graylog/
   client.go                  HTTP client: Basic Auth, search (Views API), aggregate (Scripting API), streams, fields, message
 dedup/dedup.go               SHA256-based log deduplication, custom MarshalJSON (omits _id), CapMessageIDs
 tools/
-  helpers.go                 toolSuccess/toolSuccessJSON/toolError response builders, param extraction, pagination (setPagination, pageGroups)
+  helpers.go                 toolSuccess/toolSuccessJSON/toolError response builders, param extraction, pagination (setPagination, pageGroups), MaxGraylogCallsPerTool, withSizeHint
   fit_result.go              Generic progressive response fitting (resultAdapter + fitResult, fitListResult for list tools)
-  search_logs.go             search_logs tool + executeSearch (optional stream_id for stream filtering, extract_templates for ULP templateization)
+  search_logs.go             search_logs tool + executeSearch (optional stream_id for stream filtering, extract_templates for ULP templateization), pinTimeRange, fetchBatch
   templateize.go             ULP-based log templateization: templateizeMessages, capTemplateMessageIDs, fitTemplateSearchResult
   list_streams.go            list_streams tool (filters disabled, optional title substring filter)
   list_fields.go             list_fields tool (optional name substring filter, sorted []string output — no types, API doesn't return them)
@@ -104,9 +104,11 @@ Each tool handler:
 
 ### Search routing
 - `client.Search()` builds a Views API request (`POST /api/views/search/sync`): if `from` AND `to` are set → absolute timerange, otherwise → relative timerange
-- Default relative range is 300 seconds (5 minutes)
-- `search_logs` caps `limit` at `maxSearchLimit` (10000, Elasticsearch max result window); `client.Search` itself does not cap
-- `client.do` (shared by `doGet`/`doPost`) reads at most 10 MiB of a response; a larger successful response returns `graylog.ErrResponseTooLarge` instead of truncated JSON
+- Default relative range is `graylog.DefaultRelativeRange` (300 seconds)
+- `executeSearch` pins a relative range to the absolute window it covers now (`pinTimeRange`, MCP server clock) before any Graylog request, and every search response includes that `from`/`to`. All requests of one call (dedup retry, batch shrinks) and later pages that pass `from`/`to` back search the same messages; a relative range re-evaluated per call shifts pages as logs arrive
+- `search_logs` caps `limit` at `maxSearchLimit` (10000, Elasticsearch max result window); `client.Search` itself does not cap. Plain mode (no dedup/templates) also keeps `offset + limit` within the window: `offset >= 10000` is a tool error, `limit` is shortened, and `has_more` stops at the window
+- `client.do` (shared by `doGet`/`doPost`) reads at most 10 MiB of a response; a larger successful response returns `graylog.ErrResponseTooLarge` instead of truncated JSON. The error carries no parameter hint: tools add one that fits their parameters with `withSizeHint`
+- Grouped modes fetch through `fetchBatch`: on `ErrResponseTooLarge` it retries with a quarter of the batch, at most `maxBatchShrinks` times, and the response gets `batch_size_capped: true` (a capped batch cannot grow). `MaxGraylogCallsPerTool` (helpers.go) must cover the worst case of every tool — it sizes the HTTP write timeout
 - Stream filtering is done via `StreamIDs` field in `SearchParams`, translated to Views filter objects
 - Graylog Views API returns HTTP 200 with `results.q1.errors` populated when a query fails (parse error, invalid sort field, stream permission). `client.Search` checks `errors` before the `msgs` search-type lookup and surfaces the description as `Graylog query error: …`; otherwise the missing-`msgs` branch produces a generic, uninformative message that hides the real cause. Empty result sets are NOT this case — Graylog returns `msgs` with empty `messages` and `total_results: 0`.
 
@@ -128,13 +130,14 @@ Each tool handler:
 - `CapMessageIDs(results, 5)` is applied immediately after `Deduplicate`, before `fitResult` — the cap is always enforced
 - Dedup response key is `total_raw_results` (not `total_results`) to signal it is the raw Graylog match count, not the unique-group count
 - Dedup response key `unique_in_batch` is the count of unique groups in the fetched batch (not a global unique count); `messages_analyzed` is the batch size
-- Dedup and templates page over groups with `pageGroups`: `offset`/`limit` count groups, never raw messages. `has_more` is true when the batch has groups past the page, or (dedup only — groups keep first-occurrence order, so a larger batch only appends) the page is full and a larger batch is still possible (Graylog has more messages and the fetch is below `maxSearchLimit`) — never compare group offsets with the raw `total_results`
+- Dedup and templates page over groups with `pageGroups`: `offset`/`limit` count groups, never raw messages. `has_more` is true when the batch has groups past the page, or (dedup only — groups keep first-occurrence order, so a larger batch only appends) the page is full and a larger batch is still possible (Graylog has more messages, the fetch is below `maxSearchLimit` and not size-capped) — never compare group offsets with the raw `total_results`
+- Dedup fetches `(offset + limit) * 3` messages; when they hold fewer than `offset + limit` groups and the batch can grow, it retries once with `maxSearchLimit` messages, so `has_more=false` on a short page means no reachable message holds a new group
 - An empty result in dedup/template mode keeps that mode's response shape (`deduplicated: []` / `templates: []`) with the requested `limit`/`offset`
 
 ### Templateization (ULP)
 - `extract_templates` param on `search_logs` enables ULP-based log pattern mining via `github.com/n0madic/go-ulp`
 - Mutually exclusive with `deduplicate` — templateization subsumes dedup (groups similar, not just identical)
-- Newlines in messages are replaced with spaces before feeding to ULP (it reads line-by-line)
+- Newlines in messages are replaced with spaces before feeding to ULP (it reads line-by-line), and each line is truncated to `maxTemplateLineBytes` (64 KiB): ULP's scanner fails the whole batch on a line over 1 MiB
 - ULP `LineID` is 1-based and ULP skips empty lines: empty messages are replaced with `emptyMessagePlaceholder` so line N always maps to `messages[N-1]`
 - `MessageIDs` capped to 5 per template (same convention as dedup)
 - Templates sorted by count descending (most frequent patterns first), stable for equal counts; `offset`/`limit` apply to templates
@@ -152,8 +155,8 @@ Each tool handler:
 - Generic fitting algorithm in `fitResult()` (`tools/fit_result.go`) with `resultAdapter` callbacks:
   - Phase 1: Progressive message truncation (500 → 200 → 100 → 50 chars)
   - Phase 2: Halve message count repeatedly (`reduceMsgs` returns `false` when can't reduce further)
-  - Last resort (search only): metadata-only response with hint to use `fields` parameter
-- `list_fields`/`list_streams` use `fitListResult[T]`: halve the list, keep the full `total`, add a `hint` to use the name/title filter
+  - Last resort: metadata-only response. In search/templates it is reached with one oversized result left at `offset`: it keeps the metadata keys (`copyPresent`, including `from`/`to`), keeps the current `has_more` and sets `next_offset = offset + 1` to skip that result
+- `list_fields`/`list_streams` use `fitListResult[T]`: halve the list, keep the full `total`, add a `hint` to use the name/title filter; if one item is still too large, the list is returned empty. Both serialize an empty list as `[]`, never `null`
 - `response_truncated: true` flag added when any truncation occurs
 - Dedup `message_ids` capping (max 5) is done **before** `fitResult`, not inside it — `resultAdapter` has no `capIDs` phase
 - `get_log_context` `reduceMsgs` sets `context_incomplete = true` whenever it reduces the message window, so `context_incomplete` and `response_truncated` stay consistent
@@ -196,7 +199,7 @@ Follow the pattern of existing tools — each file is self-contained with tool d
 | `GRAYLOG_PASSWORD` | `--password` | stdio only, if no token | — | Basic auth password |
 | `GRAYLOG_TOKEN` | `--token` | stdio only, if no user/pass | — | API access token (alternative to username/password) |
 | `GRAYLOG_TLS_SKIP_VERIFY` | `--tls-skip-verify` | no | false | Skip TLS verification |
-| `GRAYLOG_TIMEOUT` | `--timeout` | no | 30s | HTTP request timeout |
+| `GRAYLOG_TIMEOUT` | `--timeout` | no | 30s | HTTP request timeout (must be positive in http transport) |
 | `GRAYLOG_MCP_TRANSPORT` | `--transport` | no | stdio | Transport: `stdio` or `http` |
 | `GRAYLOG_MCP_HTTP_BIND` | `--bind` | no | 0.0.0.0:8090 | HTTP listen address (http transport only) |
 
@@ -222,7 +225,7 @@ Two mutually exclusive modes, decided by whether `GRAYLOG_URL` is set:
 
 `isPrivateOrSpecialIP` combines the `net.IP` predicates with `blockedNets` (0.0.0.0/8, CGNAT, 192.0.0.0/24, 198.18.0.0/15, 240.0.0.0/4, local-use NAT64 64:ff9b:1::/48). Well-known NAT64 addresses (64:ff9b::/96) are judged by their embedded IPv4 address.
 
-Other HTTP server limits: `authMiddleware` caps request bodies at `maxRequestBodySize` (1 MiB) because mcp-go reads the whole body and any bearer token passes the middleware; `WriteTimeout` is `httpWriteTimeout(cfg.Timeout)` (3 sequential Graylog calls + margin) so `get_log_context` can finish.
+Other HTTP server limits: `authMiddleware` caps request bodies at `maxRequestBodySize` (1 MiB) because mcp-go reads the whole body and any bearer token passes the middleware; `WriteTimeout` is `httpWriteTimeout(cfg.Timeout)` (`tools.MaxGraylogCallsPerTool` sequential Graylog calls + margin) so the slowest tool call can finish. It is always positive — it also stops clients that never read responses from holding connections — so `config.Load` rejects a non-positive `GRAYLOG_TIMEOUT` in http transport.
 
 Don't reintroduce "header overrides server URL" — mixing a trusted URL with untrusted overrides on one transport is what broke internal Graylog access (SSRF dialer blocked the trusted private URL).
 

@@ -20,7 +20,12 @@ const maxResponseBodySize = 10 << 20
 
 // ErrResponseTooLarge is returned when a successful Graylog response exceeds
 // maxResponseBodySize. Parsing the truncated JSON would fail with an opaque error.
+// Callers add the hint that fits their parameters.
 var ErrResponseTooLarge = errors.New("response from Graylog is too large")
+
+// DefaultRelativeRange is the relative search range in seconds used when a
+// search sets neither a range nor from/to.
+const DefaultRelativeRange = 300
 
 type Client struct {
 	baseURL    string
@@ -190,7 +195,7 @@ func (c *Client) do(req *http.Request, path string) ([]byte, error) {
 		}
 	}
 	if tooLarge {
-		return nil, fmt.Errorf("%w: over %d MiB; reduce 'limit' or select specific 'fields'", ErrResponseTooLarge, maxResponseBodySize>>20)
+		return nil, fmt.Errorf("%w: over %d MiB", ErrResponseTooLarge, maxResponseBodySize>>20)
 	}
 
 	return body, nil
@@ -204,7 +209,7 @@ func (c *Client) Search(ctx context.Context, params SearchParams) (*SearchRespon
 	} else {
 		r := params.Range
 		if r == 0 {
-			r = 300
+			r = DefaultRelativeRange
 		}
 		tr = viewsTimeRange{Type: "relative", Range: r}
 	}

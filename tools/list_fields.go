@@ -35,7 +35,7 @@ func listFieldsHandler(getClient ClientFunc) func(ctx context.Context, request m
 			return toolError("Failed to get fields: " + err.Error()), nil
 		}
 
-		var fields []string
+		fields := make([]string, 0, len(resp)) // serialize as [] rather than null
 		for name := range resp {
 			if nameFilter != "" && !strings.Contains(strings.ToLower(name), nameFilter) {
 				continue

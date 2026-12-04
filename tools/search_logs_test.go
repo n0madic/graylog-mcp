@@ -521,3 +521,253 @@ func TestExecuteSearchOmitsQueryTimeInNonDedupMode(t *testing.T) {
 		t.Fatal("query_time_ms should not be present in non-dedup search_logs response")
 	}
 }
+
+// newGeneratingSearchServer answers each search with the requested window of
+// total generated messages (message i has text gen(i)) and records every call.
+// A batch over tooLargeAbove messages (when positive) gets a body over the
+// client's 10 MiB response cap.
+func newGeneratingSearchServer(t *testing.T, total int, gen func(i int) string, tooLargeAbove int, calls *[]contextSearchCall) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call, err := parseContextSearchCall(r)
+		if err != nil {
+			t.Errorf("failed to parse search call: %v", err)
+			return
+		}
+		*calls = append(*calls, call)
+		if tooLargeAbove > 0 && call.Limit > tooLargeAbove {
+			_, _ = w.Write([]byte(strings.Repeat("x", 11<<20)))
+			return
+		}
+		var messages []testLogMessage
+		for i := call.Offset; i < min(call.Offset+call.Limit, total); i++ {
+			messages = append(messages, testLogMessage{ID: fmt.Sprintf("id-%d", i), Source: "svc", Message: gen(i), Index: "idx"})
+		}
+		writeViewsSearchResponse(w, total, messages)
+	}))
+}
+
+// Regression: dedup reported has_more=false whenever a page was not full, even
+// though Graylog still had unanalyzed messages that a larger batch could group.
+func TestExecuteSearchDedupGrowsBatchWhenPageNotFull(t *testing.T) {
+	t.Run("larger batch fills the page", func(t *testing.T) {
+		var calls []contextSearchCall
+		// Every 15 consecutive messages share a text: the first 150 hold only 10 groups.
+		server := newGeneratingSearchServer(t, 1000, func(i int) string { return fmt.Sprintf("m%d", i/15) }, 0, &calls)
+		defer server.Close()
+
+		payload := runExecuteSearch(t, server.URL, graylog.SearchParams{Query: "*", Limit: 50}, true, false, defaultMaxResultSize)
+		if got := len(payload["deduplicated"].([]any)); got != 50 {
+			t.Fatalf("expected a full page of 50 groups, got %d", got)
+		}
+		if !payload["has_more"].(bool) || payload["next_offset"].(float64) != 50 {
+			t.Fatalf("expected has_more=true next_offset=50, got has_more=%v next_offset=%v", payload["has_more"], payload["next_offset"])
+		}
+		if payload["messages_analyzed"].(float64) != 1000 {
+			t.Fatalf("expected messages_analyzed=1000, got %v", payload["messages_analyzed"])
+		}
+		if len(calls) != 2 || calls[0].Limit != 150 || calls[1].Limit != maxSearchLimit {
+			t.Fatalf("expected a 150-message batch, then a retry with the largest batch, got %+v", calls)
+		}
+		if calls[0].TimeRange != calls[1].TimeRange {
+			t.Fatalf("both batches of one call must search the same window, got %+v and %+v", calls[0].TimeRange, calls[1].TimeRange)
+		}
+	})
+
+	t.Run("no new groups in the largest batch", func(t *testing.T) {
+		var calls []contextSearchCall
+		server := newGeneratingSearchServer(t, 1000, func(int) string { return "same" }, 0, &calls)
+		defer server.Close()
+
+		payload := runExecuteSearch(t, server.URL, graylog.SearchParams{Query: "*", Limit: 50}, true, false, defaultMaxResultSize)
+		if got := len(payload["deduplicated"].([]any)); got != 1 {
+			t.Fatalf("expected 1 group, got %d", got)
+		}
+		if payload["has_more"].(bool) {
+			t.Fatal("expected has_more=false: every reachable message was analyzed")
+		}
+		if payload["messages_analyzed"].(float64) != 1000 {
+			t.Fatalf("expected messages_analyzed=1000, got %v", payload["messages_analyzed"])
+		}
+	})
+}
+
+// Regression: plain search advertised next_offset past Elasticsearch's
+// 10000-result window, so the next page failed with "Result window is too large".
+func TestExecuteSearchStaysWithinResultWindow(t *testing.T) {
+	var calls []contextSearchCall
+	server := newGeneratingSearchServer(t, 50000, func(int) string { return "m" }, 0, &calls)
+	defer server.Close()
+
+	payload := runExecuteSearch(t, server.URL, graylog.SearchParams{Query: "*", Limit: 50, Offset: 9990}, false, false, defaultMaxResultSize)
+	if calls[0].Offset+calls[0].Limit > maxSearchLimit {
+		t.Fatalf("request exceeds the result window: offset=%d limit=%d", calls[0].Offset, calls[0].Limit)
+	}
+	if got := len(payload["messages"].([]any)); got != 10 {
+		t.Fatalf("expected the 10 messages left in the window, got %d", got)
+	}
+	if payload["has_more"].(bool) {
+		t.Fatal("expected has_more=false at the end of the result window")
+	}
+	if _, ok := payload["next_offset"]; ok {
+		t.Fatal("next_offset must be absent at the end of the result window")
+	}
+
+	client := graylog.NewClient(server.URL, "token", "token", false, 2*time.Second)
+	result, err := executeSearch(context.Background(), client, graylog.SearchParams{Query: "*", Limit: 50, Offset: maxSearchLimit}, false, false, defaultMaxResultSize)
+	if err != nil {
+		t.Fatalf("executeSearch returned error: %v", err)
+	}
+	if !result.IsError {
+		t.Fatal("expected a tool error for an offset past the result window")
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected no Graylog request for an offset past the result window, got %d calls", len(calls))
+	}
+}
+
+// Regression: a grouped batch over Graylog's 10 MiB response cap failed the
+// whole call, and deep dedup pages could not be fixed by lowering 'limit'.
+func TestExecuteSearchShrinksOversizedGroupedBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		deduplicate      bool
+		extractTemplates bool
+	}{
+		{name: "dedup", deduplicate: true},
+		{name: "templates", extractTemplates: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []contextSearchCall
+			// A 3000-message batch is over the cap, a quarter of it fits.
+			server := newGeneratingSearchServer(t, 100000, func(i int) string { return fmt.Sprintf("event %d", i%7) }, 1000, &calls)
+			defer server.Close()
+
+			payload := runExecuteSearch(t, server.URL, graylog.SearchParams{Query: "*", Limit: 1000}, tc.deduplicate, tc.extractTemplates, defaultMaxResultSize)
+			if capped, _ := payload["batch_size_capped"].(bool); !capped {
+				t.Fatalf("expected batch_size_capped=true, got %v", payload["batch_size_capped"])
+			}
+			if payload["messages_analyzed"].(float64) != 750 {
+				t.Fatalf("expected messages_analyzed=750, got %v", payload["messages_analyzed"])
+			}
+			if payload["has_more"].(bool) {
+				t.Fatal("expected has_more=false: the batch cannot grow past the size cap")
+			}
+			if len(calls) != 2 || calls[0].Limit != 3000 || calls[1].Limit != 750 {
+				t.Fatalf("expected a 3000-message batch shrunk to 750, got %+v", calls)
+			}
+		})
+	}
+}
+
+// Regression: relative ranges were re-evaluated on every call, so each page of a
+// paginated search covered a different window and pages repeated or skipped results.
+func TestExecuteSearchPinsRelativeRange(t *testing.T) {
+	var calls []contextSearchCall
+	server := newGeneratingSearchServer(t, 100, func(int) string { return "m" }, 0, &calls)
+	defer server.Close()
+
+	payload := runExecuteSearch(t, server.URL, graylog.SearchParams{Query: "*", Limit: 10, Range: 600}, false, false, defaultMaxResultSize)
+	tr := calls[0].TimeRange
+	if tr.Type != "absolute" {
+		t.Fatalf("expected an absolute time range, got %+v", tr)
+	}
+	from, err := time.Parse(time.RFC3339, tr.From)
+	if err != nil {
+		t.Fatalf("invalid from %q: %v", tr.From, err)
+	}
+	to, err := time.Parse(time.RFC3339, tr.To)
+	if err != nil {
+		t.Fatalf("invalid to %q: %v", tr.To, err)
+	}
+	if to.Sub(from) != 600*time.Second {
+		t.Fatalf("expected a 600s window, got %v", to.Sub(from))
+	}
+	if payload["from"] != tr.From || payload["to"] != tr.To {
+		t.Fatalf("expected the searched window in the response, got from=%v to=%v", payload["from"], payload["to"])
+	}
+
+	// The next page passes the returned window back and searches the same messages.
+	runExecuteSearch(t, server.URL, graylog.SearchParams{Query: "*", Limit: 10, Offset: 10, From: tr.From, To: tr.To}, false, false, defaultMaxResultSize)
+	if calls[1].TimeRange != tr {
+		t.Fatalf("expected the next page to search the same window, got %+v", calls[1].TimeRange)
+	}
+}
+
+// Regression: the metadata-only fallback said has_more=true without next_offset,
+// so a client paging by next_offset could not get past an oversized result.
+func TestFitSearchResultLastResortPagination(t *testing.T) {
+	huge := strings.Repeat("x", 60000)
+	msg := func(id string) map[string]any {
+		return map[string]any{"message": map[string]any{"_id": id, "message": "m", "blob": huge}, "index": "idx"}
+	}
+	newResult := func(offset int, messages ...map[string]any) map[string]any {
+		result := map[string]any{
+			"messages":      messages,
+			"total_results": offset + len(messages),
+			"limit":         len(messages),
+			"offset":        offset,
+			"from":          "2024-01-01T00:00:00.000Z",
+			"to":            "2024-01-01T00:05:00.000Z",
+		}
+		setPagination(result, offset, len(messages), false)
+		return result
+	}
+
+	t.Run("more results follow", func(t *testing.T) {
+		toolResult, err := fitSearchResult(newResult(5, msg("a"), msg("b")), defaultMaxResultSize, false)
+		if err != nil {
+			t.Fatalf("fitSearchResult returned error: %v", err)
+		}
+		payload := decodeToolResultJSON(t, toolResult)
+		if _, ok := payload["error"]; !ok {
+			t.Fatal("expected the metadata-only fallback")
+		}
+		// Halving dropped "b", so results follow the oversized "a" at offset 5.
+		if !payload["has_more"].(bool) || payload["next_offset"].(float64) != 6 {
+			t.Fatalf("expected has_more=true next_offset=6, got has_more=%v next_offset=%v", payload["has_more"], payload["next_offset"])
+		}
+		if payload["from"] != "2024-01-01T00:00:00.000Z" || payload["to"] != "2024-01-01T00:05:00.000Z" {
+			t.Fatalf("expected the searched window to survive the fallback, got from=%v to=%v", payload["from"], payload["to"])
+		}
+	})
+
+	t.Run("last result", func(t *testing.T) {
+		toolResult, err := fitSearchResult(newResult(6, msg("a")), defaultMaxResultSize, false)
+		if err != nil {
+			t.Fatalf("fitSearchResult returned error: %v", err)
+		}
+		payload := decodeToolResultJSON(t, toolResult)
+		if payload["has_more"].(bool) {
+			t.Fatal("expected has_more=false for the last result")
+		}
+		if _, ok := payload["next_offset"]; ok {
+			t.Fatal("next_offset must be absent when has_more=false")
+		}
+	})
+}
+
+// Regression: template fitting dropped templates without a test that next_offset
+// follows the templates actually returned.
+func TestFitTemplateSearchResultReportsNextOffset(t *testing.T) {
+	longID := strings.Repeat("i", 1000)
+	templates := make([]TemplateResult, 8)
+	for i := range templates {
+		templates[i] = TemplateResult{Template: fmt.Sprintf("template %d", i), Count: 1, MessageIDs: []string{longID, longID, longID, longID, longID}}
+	}
+	result := map[string]any{"templates": templates, "total_results": 100, "template_count": 20, "limit": 8, "offset": 4}
+	setPagination(result, 4, len(templates), true)
+
+	toolResult, err := fitTemplateSearchResult(result, 12000)
+	if err != nil {
+		t.Fatalf("fitTemplateSearchResult returned error: %v", err)
+	}
+	payload := decodeToolResultJSON(t, toolResult)
+	returned := len(payload["templates"].([]any))
+	if returned == 0 || returned >= len(templates) {
+		t.Fatalf("expected fitting to drop some templates, got %d", returned)
+	}
+	if !payload["has_more"].(bool) || payload["next_offset"].(float64) != float64(4+returned) {
+		t.Fatalf("expected has_more=true next_offset=%d, got has_more=%v next_offset=%v", 4+returned, payload["has_more"], payload["next_offset"])
+	}
+}
