@@ -43,6 +43,8 @@ Verify changes compile with `go build ./...`, pass `go vet ./...`, and `go test 
 
 ```
 main.go                      Entry point: newApp().Run; runServer (stdio or Streamable HTTP: authMiddleware, httpBaseClient, SSRF validation), newStaticClient
+access_mode.go               HTTP behind Cloudflare Access: accessMiddleware (Access JWT -> client from X-Graylog-Token, else optional service account; caller identity in context), auditToolCall hook
+access/access.go             Verifier for Access application tokens (Cf-Access-Jwt-Assertion): go-oidc RS256 against <team>/cdn-cgi/access/certs, iss, aud, exp, nbf; returns email or service-token:<client ID>
 cli.go                       Command line (urfave/cli v3): root command runs the server, one subcommand per tool (toolCommand, flags from the tool's InputSchema)
 config/config.go             Global flags with env var sources (Flags), Load(cmd, oneShot) validation
 graylog/
@@ -80,6 +82,9 @@ main.go
   httpBaseClient(cfg)     shared transport: plain client if GRAYLOG_URL set, SSRF-safe dialer otherwise
   tools.RegisterAll()     handlers fetch the per-request client via clientFromContext
   authMiddleware()        resolve Graylog URL + Authorization header -> per-request client in context
+                          (behind Cloudflare Access, GRAYLOG_MCP_ACCESS_*: accessMiddleware verifies the Access JWT
+                          instead and injects a client for the caller's X-Graylog-Token, or the service-account client
+                          when the header is absent and server credentials are set; auditToolCall logs each call)
   NewStreamableHTTPServer stateless, endpoint /mcp, no TLS (expects a TLS-terminating proxy)
 ```
 
@@ -229,6 +234,8 @@ Follow the pattern of existing tools — each file is self-contained with tool d
 | `GRAYLOG_TIMEOUT` | `--timeout` | no | 30s | HTTP request timeout (must be positive in http transport) |
 | `GRAYLOG_MCP_TRANSPORT` | `--transport` | no | stdio | Transport: `stdio` or `http` (ignored in CLI mode) |
 | `GRAYLOG_MCP_HTTP_BIND` | `--bind` | no | 0.0.0.0:8090 | HTTP listen address (http transport only) |
+| `GRAYLOG_MCP_ACCESS_TEAM_DOMAIN` | `--access-team-domain` | no | — | Cloudflare Access team domain `https://<team>.cloudflareaccess.com` (http transport only; with the AUD tag it turns on Access mode) |
+| `GRAYLOG_MCP_ACCESS_AUD` | `--access-aud` | with the team domain | — | Application Audience (AUD) tag of the Access application in front of the server |
 
 Flags are declared in `config.Flags()` with `cli.EnvVars` sources. CLI flags override env vars. Both `-url` and `--url` work. An empty env var means "not set": urfave/cli reads it as an empty string, so `Load` restores the `transport`/`bind` defaults. `--password`/`--token` are the exception: they have no `Sources`, `Load` reads `GRAYLOG_PASSWORD`/`GRAYLOG_TOKEN` itself when the flag is not set (`secret`), so a set flag always came from the command line and gets the process-listing warning (urfave/cli does not expose a value's source; comparing with the env var missed `--token "$GRAYLOG_TOKEN"`). `Load` writes warnings to the root command's `ErrWriter`.
 
@@ -241,7 +248,9 @@ Two mutually exclusive authentication methods are supported:
 
 If a token is provided, it takes precedence. At least one method must be configured or the server exits immediately.
 
-In http mode, server-side credentials are ignored (a warning is printed at startup); each request sends `Authorization: Bearer <token>` or `Authorization: Basic base64(user:pass)`.
+In http mode without Cloudflare Access, server-side credentials are ignored (a warning is printed at startup); each request sends `Authorization: Bearer <token>` or `Authorization: Basic base64(user:pass)`.
+
+Behind Cloudflare Access (`GRAYLOG_MCP_ACCESS_*`, `newAccessHandler`): `GRAYLOG_URL` is required and validated once at startup, every request needs a valid `Cf-Access-Jwt-Assertion` (401 otherwise), `Authorization` is ignored. Graylog is called with the caller's `X-Graylog-Token` or, without the header, with server-side credentials as an optional service account. Missing token without a service account → 403 (an MCP client answers 401 by signing in again), blank `X-Graylog-Token` → 400 (never the service account). `auditToolCall` writes one stderr line per tool call: identity, `graylog=user-token|service-account`, tool, arguments cut at `maxAuditArgumentsSize`.
 
 ### HTTP mode target URL & SSRF
 

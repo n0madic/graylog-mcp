@@ -64,6 +64,8 @@ The server is configured via environment variables or CLI flags. CLI flags take 
 | `GRAYLOG_TIMEOUT` | `--timeout` | No | `30s` | HTTP request timeout (must be positive in http transport: it also sizes the server's write timeout) |
 | `GRAYLOG_MCP_TRANSPORT` | `--transport` | No | `stdio` | Transport: `stdio` or `http` (ignored in CLI mode) |
 | `GRAYLOG_MCP_HTTP_BIND` | `--bind` | No | `0.0.0.0:8090` | HTTP listen address (http transport only; ignored in CLI mode) |
+| `GRAYLOG_MCP_ACCESS_TEAM_DOMAIN` | `--access-team-domain` | No | - | Cloudflare Access team domain, `https://<team>.cloudflareaccess.com` (http transport only; see [Behind Cloudflare Access](#behind-cloudflare-access)) |
+| `GRAYLOG_MCP_ACCESS_AUD` | `--access-aud` | With the team domain | - | Application Audience (AUD) tag of the Access application in front of the server |
 
 ### Authentication
 
@@ -124,6 +126,37 @@ Recommendations:
 - Restrict network access to the service (VPN or IP allowlist). It forwards authentication attempts to Graylog and has no rate limiting of its own — add it at the proxy if the service is widely reachable.
 - Make sure the proxy does not log the `Authorization` header.
 - Use per-user tokens with minimal Graylog permissions rather than a shared admin account.
+
+### Behind Cloudflare Access
+
+The server can sit behind a [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/) application, for example to be added to a Cloudflare MCP server portal. Users then sign in through your identity provider instead of handling Graylog tokens.
+
+When both `GRAYLOG_MCP_ACCESS_TEAM_DOMAIN` and `GRAYLOG_MCP_ACCESS_AUD` are set (http transport only):
+
+- Every request must carry a valid Access application token in the `Cf-Access-Jwt-Assertion` header. The server checks its RS256 signature against `<team domain>/cdn-cgi/access/certs` (refetched when Access rotates its key), the issuer, the audience, `exp` and `nbf`. Anything else gets HTTP 401; the `Authorization` header is ignored, so a Graylog token alone does not bypass Access.
+- The server calls a pinned `GRAYLOG_URL` (required; `X-Graylog-URL` is rejected) with one of two credentials:
+  - **The caller's own Graylog access token**, sent in the `X-Graylog-Token` header (the raw token, no `Bearer`). Graylog then applies that user's permissions. Use it when connecting to the server directly; a Cloudflare MCP server portal authenticates to the server the same way for every user and does not send it.
+  - **The server's service account** (`GRAYLOG_TOKEN` or `GRAYLOG_USERNAME`/`GRAYLOG_PASSWORD`) for requests without `X-Graylog-Token`. It is optional: without it every request must carry `X-Graylog-Token`, or it gets HTTP 403 (not 401: the Access sign-in succeeded, and MCP clients answer 401 by signing in again). Give that account read-only permissions on the streams the users may see.
+  - A blank `X-Graylog-Token` (for example from an unset variable in `--header`) gets HTTP 400; it never falls back to the service account.
+- The server writes one line per tool call to stderr: the caller as Access reported it (the user's email, or `service-token:<client ID>` for an Access service token), which Graylog credentials served the call (`user-token` or `service-account`), the tool and its arguments (cut at 4 KiB). With `user-token` the Graylog token is whatever the caller sent; Access proves the identity, not that the token belongs to it.
+
+```
+tool call: identity="jane@example.com" graylog="service-account" tool="search_logs" arguments={"query":"level:ERROR","range":3600}
+```
+
+A direct connection with your own Graylog token, for example from Claude Code:
+
+```bash
+claude mcp add --transport http graylog https://<hostname>/mcp --header "X-Graylog-Token: <your_graylog_token>"
+```
+
+Setup:
+
+1. Deploy the server pinned to your Graylog, with a service account token if requests without `X-Graylog-Token` should be served, on a hostname proxied by Cloudflare.
+2. In Cloudflare One, create an Access application for that hostname (type *MCP server*, or *self-hosted*) with the Access policies of the users who may query Graylog, and turn on *Managed OAuth* in its advanced settings so that MCP clients can sign in.
+3. Copy the application's *Application Audience (AUD) Tag* and set `GRAYLOG_MCP_ACCESS_AUD` to it, and `GRAYLOG_MCP_ACCESS_TEAM_DOMAIN` to `https://<your-team>.cloudflareaccess.com`.
+4. Let the server reach `<your-team>.cloudflareaccess.com` on port 443 for the signing keys.
+5. Add the server to an MCP server portal, or connect a client to `https://<hostname>/mcp` directly.
 
 ## CLI mode
 

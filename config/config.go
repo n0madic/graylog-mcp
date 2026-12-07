@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/urfave/cli/v3"
@@ -24,6 +25,25 @@ type Config struct {
 	Timeout       time.Duration
 	Transport     string // "stdio" or "http"
 	Bind          string // HTTP listen address, e.g. "0.0.0.0:8090"
+
+	// Cloudflare Access in front of the http server: when both are set, every
+	// request must carry a valid Access application token, and the server calls
+	// Graylog with the caller's own token (X-Graylog-Token) or, without one, with
+	// its own credentials (Token or Username/Password), if it has any.
+	AccessTeamDomain string // https://<team>.cloudflareaccess.com
+	AccessAUD        string // Application Audience (AUD) tag of the Access application
+}
+
+// AccessAuth reports whether the http server authenticates requests with
+// Cloudflare Access instead of per-request Graylog credentials.
+func (c *Config) AccessAuth() bool {
+	return c.AccessTeamDomain != "" && c.AccessAUD != ""
+}
+
+// HasCredentials reports whether startup configuration holds Graylog
+// credentials: a token, or a username with a password.
+func (c *Config) HasCredentials() bool {
+	return c.Token != "" || (c.Username != "" && c.Password != "")
 }
 
 // Secret flags have no env Sources: Load reads their env vars itself, so a set
@@ -46,6 +66,8 @@ func Flags() []cli.Flag {
 		&cli.DurationFlag{Name: "timeout", Value: 30 * time.Second, Usage: "HTTP request timeout", Sources: cli.EnvVars("GRAYLOG_TIMEOUT")},
 		&cli.StringFlag{Name: "transport", Value: defaultTransport, Usage: `Transport type: "stdio" or "http" (server only)`, Sources: cli.EnvVars("GRAYLOG_MCP_TRANSPORT")},
 		&cli.StringFlag{Name: "bind", Value: defaultBind, Usage: "HTTP listen address (http transport only)", Sources: cli.EnvVars("GRAYLOG_MCP_HTTP_BIND")},
+		&cli.StringFlag{Name: "access-team-domain", Usage: "Cloudflare Access team domain, https://<team>.cloudflareaccess.com (http transport only; requires --access-aud)", Sources: cli.EnvVars("GRAYLOG_MCP_ACCESS_TEAM_DOMAIN")},
+		&cli.StringFlag{Name: "access-aud", Usage: "Application Audience (AUD) tag of the Cloudflare Access application in front of the server (http transport only)", Sources: cli.EnvVars("GRAYLOG_MCP_ACCESS_AUD")},
 	}
 }
 
@@ -63,6 +85,9 @@ func Load(cmd *cli.Command, oneShot bool) (*Config, error) {
 		Timeout:       cmd.Duration("timeout"),
 		Transport:     cmd.String("transport"),
 		Bind:          cmd.String("bind"),
+
+		AccessTeamDomain: strings.TrimSuffix(strings.TrimSpace(cmd.String("access-team-domain")), "/"),
+		AccessAUD:        strings.TrimSpace(cmd.String("access-aud")),
 	}
 	// An empty env var means "not set", but urfave/cli reads it as an empty string.
 	if cfg.Transport == "" {
@@ -98,6 +123,20 @@ func Load(cmd *cli.Command, oneShot bool) (*Config, error) {
 		fmt.Fprintf(warnings, "WARNING: TLS certificate verification is disabled. Credentials may be vulnerable to interception.\n")
 	}
 
+	if !httpServer && (cfg.AccessTeamDomain != "" || cfg.AccessAUD != "") {
+		fmt.Fprintf(warnings, "WARNING: Cloudflare Access settings are ignored outside the http server.\n")
+		cfg.AccessTeamDomain, cfg.AccessAUD = "", ""
+	}
+
+	// Behind Cloudflare Access the http server calls a pinned Graylog URL with
+	// the caller's token or its own credentials; Access tells who calls.
+	if httpServer && (cfg.AccessTeamDomain != "" || cfg.AccessAUD != "") {
+		if err := cfg.validateAccess(); err != nil {
+			return nil, err
+		}
+		return cfg, nil
+	}
+
 	// In http transport, credentials are provided per-request via the Authorization
 	// header and GRAYLOG_URL can be supplied per-request via X-Graylog-URL. The stdio
 	// server and one-shot tool calls build one client from startup configuration.
@@ -124,14 +163,34 @@ func secret(cmd *cli.Command, flag, env string, warnings io.Writer) string {
 	return cmd.String(flag)
 }
 
+// validateAccess checks the http server settings for Cloudflare Access mode.
+func (c *Config) validateAccess() error {
+	if c.AccessTeamDomain == "" || c.AccessAUD == "" {
+		return fmt.Errorf("both GRAYLOG_MCP_ACCESS_TEAM_DOMAIN and GRAYLOG_MCP_ACCESS_AUD are required for Cloudflare Access")
+	}
+	u, err := url.Parse(c.AccessTeamDomain)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("GRAYLOG_MCP_ACCESS_TEAM_DOMAIN must look like https://<team>.cloudflareaccess.com, got %q", c.AccessTeamDomain)
+	}
+	if c.GraylogURL == "" {
+		return fmt.Errorf("GRAYLOG_URL is required in Cloudflare Access mode")
+	}
+	// The service account is optional: without one, every caller sends their
+	// own Graylog token. Half of a username/password pair is a mistake.
+	if (c.Username != "" || c.Password != "") && c.Token == "" {
+		if err := c.validateStaticAuth(); err != nil {
+			return fmt.Errorf("service account for Cloudflare Access mode: %w", err)
+		}
+	}
+	return nil
+}
+
 // validateStaticAuth checks what a client built from startup configuration needs.
 func (c *Config) validateStaticAuth() error {
 	if c.GraylogURL == "" {
 		return fmt.Errorf("GRAYLOG_URL is required (env or --url flag)")
 	}
-	hasToken := c.Token != ""
-	hasCredentials := c.Username != "" && c.Password != ""
-	if !hasToken && !hasCredentials {
+	if !c.HasCredentials() {
 		return fmt.Errorf("authentication required: set GRAYLOG_TOKEN (env or --token flag) or both GRAYLOG_USERNAME and GRAYLOG_PASSWORD")
 	}
 	return nil

@@ -22,6 +22,8 @@ var graylogEnvVars = []string{
 	"GRAYLOG_TIMEOUT",
 	"GRAYLOG_MCP_TRANSPORT",
 	"GRAYLOG_MCP_HTTP_BIND",
+	"GRAYLOG_MCP_ACCESS_TEAM_DOMAIN",
+	"GRAYLOG_MCP_ACCESS_AUD",
 }
 
 // clearGraylogEnv unsets every configuration env var for the test, so the
@@ -267,5 +269,123 @@ func TestLoad_OneShotRequiresStaticAuth(t *testing.T) {
 		if _, err := load(t, true); err == nil {
 			t.Errorf("%s: expected an error for a one-shot call", name)
 		}
+	}
+}
+
+// setAccessHTTPEnv sets a valid http server behind Cloudflare Access.
+func setAccessHTTPEnv(t *testing.T) {
+	t.Helper()
+	clearGraylogEnv(t)
+	t.Setenv("GRAYLOG_MCP_TRANSPORT", "http")
+	t.Setenv("GRAYLOG_URL", "https://graylog.example.com")
+	t.Setenv("GRAYLOG_TOKEN", "service-token")
+	t.Setenv("GRAYLOG_MCP_ACCESS_TEAM_DOMAIN", "https://team.cloudflareaccess.com")
+	t.Setenv("GRAYLOG_MCP_ACCESS_AUD", "aud-tag")
+}
+
+func TestLoad_AccessAuth(t *testing.T) {
+	setAccessHTTPEnv(t)
+	cfg, warnings, err := loadWithWarnings(t, false)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.AccessAuth() {
+		t.Error("AccessAuth() = false, want true")
+	}
+	if cfg.AccessTeamDomain != "https://team.cloudflareaccess.com" || cfg.AccessAUD != "aud-tag" {
+		t.Errorf("access settings = %q, %q", cfg.AccessTeamDomain, cfg.AccessAUD)
+	}
+	// The server-held credentials are used, not ignored.
+	if strings.Contains(warnings, "ignored") {
+		t.Errorf("unexpected warning: %s", warnings)
+	}
+	if !cfg.HasCredentials() {
+		t.Error("HasCredentials() = false with GRAYLOG_TOKEN set")
+	}
+}
+
+// Without a service account every caller sends their own Graylog token.
+func TestLoad_AccessAuthWithoutServiceAccount(t *testing.T) {
+	setAccessHTTPEnv(t)
+	t.Setenv("GRAYLOG_TOKEN", "")
+	cfg, err := load(t, false)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.AccessAuth() || cfg.HasCredentials() {
+		t.Errorf("AccessAuth() = %v, HasCredentials() = %v, want true, false", cfg.AccessAuth(), cfg.HasCredentials())
+	}
+}
+
+// The service account may be a username and password instead of a token.
+func TestLoad_AccessAuthUsernamePasswordServiceAccount(t *testing.T) {
+	setAccessHTTPEnv(t)
+	t.Setenv("GRAYLOG_TOKEN", "")
+	t.Setenv("GRAYLOG_USERNAME", "svc")
+	t.Setenv("GRAYLOG_PASSWORD", "secret")
+	cfg, err := load(t, false)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.HasCredentials() {
+		t.Error("HasCredentials() = false with GRAYLOG_USERNAME and GRAYLOG_PASSWORD set")
+	}
+}
+
+func TestLoad_AccessAuthFlags(t *testing.T) {
+	clearGraylogEnv(t)
+	t.Setenv("GRAYLOG_TOKEN", "service-token")
+	cfg, err := load(t, false,
+		"--transport", "http", "--url", "https://graylog.example.com",
+		"--access-team-domain", "https://team.cloudflareaccess.com", "--access-aud", "aud-tag")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.AccessAuth() {
+		t.Error("AccessAuth() = false, want true")
+	}
+}
+
+func TestLoad_AccessAuthRejects(t *testing.T) {
+	tests := map[string]map[string]string{
+		"team domain without aud":   {"GRAYLOG_MCP_ACCESS_AUD": ""},
+		"aud without team domain":   {"GRAYLOG_MCP_ACCESS_TEAM_DOMAIN": ""},
+		"no graylog url":            {"GRAYLOG_URL": ""},
+		"username without password": {"GRAYLOG_TOKEN": "", "GRAYLOG_USERNAME": "svc"},
+		"password without username": {"GRAYLOG_TOKEN": "", "GRAYLOG_PASSWORD": "secret"},
+		"plain http team domain":    {"GRAYLOG_MCP_ACCESS_TEAM_DOMAIN": "http://team.cloudflareaccess.com"},
+		"team domain with path":     {"GRAYLOG_MCP_ACCESS_TEAM_DOMAIN": "https://team.cloudflareaccess.com/cdn-cgi/access/certs"},
+		"bare team name":            {"GRAYLOG_MCP_ACCESS_TEAM_DOMAIN": "team"},
+	}
+	for name, env := range tests {
+		t.Run(name, func(t *testing.T) {
+			setAccessHTTPEnv(t)
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if _, err := load(t, false); err == nil {
+				t.Error("expected an error")
+			}
+		})
+	}
+}
+
+// Access settings only apply to the http server; stdio and one-shot calls warn.
+func TestLoad_AccessIgnoredOutsideHTTP(t *testing.T) {
+	for name, oneShot := range map[string]bool{"stdio": false, "one-shot": true} {
+		t.Run(name, func(t *testing.T) {
+			setAccessHTTPEnv(t)
+			t.Setenv("GRAYLOG_MCP_TRANSPORT", "stdio")
+			cfg, warnings, err := loadWithWarnings(t, oneShot)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.AccessAuth() {
+				t.Error("AccessAuth() = true outside the http server")
+			}
+			if !strings.Contains(warnings, "Cloudflare Access settings are ignored") {
+				t.Errorf("missing warning, got: %q", warnings)
+			}
+		})
 	}
 }

@@ -11,7 +11,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/n0madic/graylog-mcp/config"
 	"github.com/n0madic/graylog-mcp/graylog"
 	"github.com/n0madic/graylog-mcp/tools"
@@ -330,4 +333,285 @@ func TestHTTPBaseClientPrivateAddressHandling(t *testing.T) {
 			t.Fatalf("expected SSRF block error, got %v", err)
 		}
 	})
+}
+
+// fakeVerifier accepts one token and reports a fixed identity for it.
+type fakeVerifier struct {
+	token, identity string
+}
+
+func (f *fakeVerifier) Verify(_ context.Context, raw string) (string, error) {
+	if raw == "" || raw != f.token {
+		return "", errors.New("invalid token")
+	}
+	return f.identity, nil
+}
+
+const testGraylogURL = "https://graylog.example.com"
+
+// accessSeen records what accessMiddleware passed on to the MCP server.
+type accessSeen struct {
+	called      bool
+	identity    string
+	graylogAuth string
+	client      *graylog.Client
+}
+
+func accessHandler(t *testing.T, service *graylog.Client) (http.Handler, *accessSeen) {
+	t.Helper()
+	seen := &accessSeen{}
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen.called = true
+		seen.identity = identityFromContext(r.Context())
+		seen.graylogAuth = graylogAuthFromContext(r.Context())
+		seen.client = clientFromContext(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	})
+	v := &fakeVerifier{token: "good", identity: "user@example.com"}
+	base := graylog.NewClient("", "", "", false, time.Second)
+	return accessMiddleware(v, testGraylogURL, base, service)(next), seen
+}
+
+func newServiceClient() *graylog.Client {
+	return graylog.NewClient(testGraylogURL, "service-token", "token", false, time.Second)
+}
+
+func TestAccessMiddlewareUsesServiceAccount(t *testing.T) {
+	service := newServiceClient()
+	handler, seen := accessHandler(t, service)
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req.Header.Set("Cf-Access-Jwt-Assertion", "good")
+	// Managed OAuth clients send an opaque Access token here; it must not matter.
+	req.Header.Set("Authorization", "Bearer oauth:opaque")
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusNoContent || !seen.called {
+		t.Fatalf("expected the request to pass, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if seen.identity != "user@example.com" {
+		t.Errorf("identity in context = %q", seen.identity)
+	}
+	if seen.client != service || seen.graylogAuth != graylogAuthService {
+		t.Errorf("expected the service account, got graylog auth %q", seen.graylogAuth)
+	}
+}
+
+// A caller's own Graylog token in X-Graylog-Token replaces the service account,
+// so Graylog applies that user's permissions.
+func TestAccessMiddlewareUsesCallerGraylogToken(t *testing.T) {
+	var gotUser, gotPass string
+	graylogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUser, gotPass, _ = r.BasicAuth()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"total":0,"streams":[]}`)
+	}))
+	defer graylogSrv.Close()
+
+	for name, service := range map[string]*graylog.Client{"with service account": newServiceClient(), "without service account": nil} {
+		t.Run(name, func(t *testing.T) {
+			gotUser, gotPass = "", ""
+			var callErr error
+			var graylogAuth string
+			next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				graylogAuth = graylogAuthFromContext(r.Context())
+				_, callErr = clientFromContext(r.Context()).GetStreams(r.Context())
+				w.WriteHeader(http.StatusNoContent)
+			})
+			v := &fakeVerifier{token: "good", identity: "user@example.com"}
+			base := graylog.NewClient("", "", "", false, time.Second)
+			handler := accessMiddleware(v, graylogSrv.URL, base, service)(next)
+
+			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			req.Header.Set("Cf-Access-Jwt-Assertion", "good")
+			req.Header.Set("X-Graylog-Token", " user-graylog-token ")
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusNoContent {
+				t.Fatalf("status = %d: %s", rr.Code, rr.Body.String())
+			}
+			if callErr != nil {
+				t.Fatalf("GetStreams: %v", callErr)
+			}
+			if gotUser != "user-graylog-token" || gotPass != "token" {
+				t.Errorf("Graylog got basic auth %q:%q, want the caller's token", gotUser, gotPass)
+			}
+			if graylogAuth != graylogAuthUserToken {
+				t.Errorf("graylog auth in context = %q", graylogAuth)
+			}
+		})
+	}
+}
+
+func TestAccessMiddlewareRejects(t *testing.T) {
+	tests := []struct {
+		name    string
+		service *graylog.Client
+		headers map[string]string
+		code    int
+	}{
+		{"no access token", newServiceClient(), nil, http.StatusUnauthorized},
+		// A Graylog token alone must not bypass Access, in either header.
+		{"graylog bearer only", newServiceClient(), map[string]string{"Authorization": "Bearer graylog-token"}, http.StatusUnauthorized},
+		{"graylog token header only", nil, map[string]string{"X-Graylog-Token": "graylog-token"}, http.StatusUnauthorized},
+		{"invalid access token", newServiceClient(), map[string]string{"Cf-Access-Jwt-Assertion": "forged"}, http.StatusUnauthorized},
+		{"graylog url override", newServiceClient(), map[string]string{"Cf-Access-Jwt-Assertion": "good", "X-Graylog-URL": "https://other.example.com"}, http.StatusBadRequest},
+		// Access is checked first: an unauthenticated caller learns nothing about the configuration.
+		{"graylog url override without access token", newServiceClient(), map[string]string{"X-Graylog-URL": "https://other.example.com"}, http.StatusUnauthorized},
+		// Without a service account every caller brings a Graylog token. 403, not
+		// 401: the Access sign-in succeeded, and MCP clients answer 401 by signing in again.
+		{"no graylog token and no service account", nil, map[string]string{"Cf-Access-Jwt-Assertion": "good"}, http.StatusForbidden},
+		// A blank header is a client mistake (an unset variable), not a request
+		// for the service account.
+		{"blank graylog token and no service account", nil, map[string]string{"Cf-Access-Jwt-Assertion": "good", "X-Graylog-Token": "  "}, http.StatusBadRequest},
+		{"blank graylog token with service account", newServiceClient(), map[string]string{"Cf-Access-Jwt-Assertion": "good", "X-Graylog-Token": ""}, http.StatusBadRequest},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler, seen := accessHandler(t, tt.service)
+			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			for k, val := range tt.headers {
+				req.Header.Set(k, val)
+			}
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			if rr.Code != tt.code {
+				t.Errorf("status = %d, want %d", rr.Code, tt.code)
+			}
+			if seen.called {
+				t.Error("the request reached the MCP server")
+			}
+		})
+	}
+}
+
+func TestAccessMiddlewareLimitsRequestBody(t *testing.T) {
+	var readErr error
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, readErr = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	v := &fakeVerifier{token: "good", identity: "user@example.com"}
+	handler := accessMiddleware(v, testGraylogURL, graylog.NewClient("", "", "", false, time.Second), newServiceClient())(next)
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(strings.Repeat("x", maxRequestBodySize+1)))
+	req.Header.Set("Cf-Access-Jwt-Assertion", "good")
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+
+	var maxErr *http.MaxBytesError
+	if !errors.As(readErr, &maxErr) {
+		t.Fatalf("expected *http.MaxBytesError reading an oversized body, got %v", readErr)
+	}
+}
+
+func TestAuditToolCallLogsIdentityToolAndArguments(t *testing.T) {
+	var out strings.Builder
+	hook := auditToolCall(&out)
+
+	ctx := context.WithValue(context.Background(), identityContextKey, "user@example.com")
+	ctx = context.WithValue(ctx, graylogAuthContextKey, graylogAuthUserToken)
+	req := &mcp.CallToolRequest{}
+	req.Params.Name = "search_logs"
+	req.Params.Arguments = map[string]any{"query": "level:ERROR\nforged line"}
+	hook(ctx, 1, req)
+
+	line := out.String()
+	for _, want := range []string{`identity="user@example.com"`, `graylog="user-token"`, `tool="search_logs"`, `"query":"level:ERROR\nforged line"`} {
+		if !strings.Contains(line, want) {
+			t.Errorf("audit line %q lacks %s", line, want)
+		}
+	}
+	// Arguments come from the caller: they must not be able to start a new log line.
+	if strings.Count(line, "\n") != 1 {
+		t.Errorf("audit entry spans several lines: %q", line)
+	}
+}
+
+// Arguments come from the caller and a request body may hold up to
+// maxRequestBodySize, so one audit line must stay bounded.
+func TestAuditToolCallBoundsArguments(t *testing.T) {
+	var out strings.Builder
+	req := &mcp.CallToolRequest{}
+	req.Params.Name = "search_logs"
+	// Multi-byte runes: the cut must not split one.
+	req.Params.Arguments = map[string]any{"query": strings.Repeat("я", maxRequestBodySize/4)}
+	auditToolCall(&out)(context.Background(), 1, req)
+
+	line := out.String()
+	if len(line) > maxAuditArgumentsSize+256 {
+		t.Errorf("audit line is %d bytes, want at most about %d", len(line), maxAuditArgumentsSize)
+	}
+	if !strings.Contains(line, "(truncated, ") || !strings.HasSuffix(line, " bytes)\n") {
+		t.Errorf("audit line does not say it was truncated: ...%s", line[max(0, len(line)-80):])
+	}
+	if !utf8.ValidString(line) {
+		t.Error("truncation split a multi-byte rune")
+	}
+	if strings.Count(line, "\n") != 1 {
+		t.Error("audit entry spans several lines")
+	}
+}
+
+// newAccessHandler validates the pinned Graylog URL once, at startup, where
+// authMiddleware checks it per request.
+func TestNewAccessHandlerValidatesGraylogURL(t *testing.T) {
+	cfg := &config.Config{
+		AccessTeamDomain: "https://team.cloudflareaccess.com",
+		AccessAUD:        "aud-tag",
+		Timeout:          time.Second,
+	}
+	for _, bad := range []string{"https://", "https://user:pass@graylog.example.com", "https://graylog.example.com/#frag"} {
+		cfg.GraylogURL = bad
+		if _, err := newAccessHandler(cfg, http.NotFoundHandler()); err == nil {
+			t.Errorf("GRAYLOG_URL %q: expected an error", bad)
+		}
+	}
+	cfg.GraylogURL = testGraylogURL
+	if _, err := newAccessHandler(cfg, http.NotFoundHandler()); err != nil {
+		t.Errorf("valid configuration: %v", err)
+	}
+}
+
+// The identity accessMiddleware puts into the request context must reach the
+// audit hook through mcp-go's stateless Streamable HTTP server, the same
+// composition runServer builds in Access mode.
+func TestAccessModeAuditsCallerThroughMCPServer(t *testing.T) {
+	var audit strings.Builder
+	hooks := &server.Hooks{}
+	hooks.AddBeforeCallTool(auditToolCall(&audit))
+	s := server.NewMCPServer("graylog-mcp", "test", server.WithToolCapabilities(true), server.WithHooks(hooks))
+	s.AddTool(mcp.NewTool("echo"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("identity " + identityFromContext(ctx)), nil
+	})
+	httpSrv := server.NewStreamableHTTPServer(s, server.WithEndpointPath("/mcp"), server.WithStateLess(true))
+	v := &fakeVerifier{token: "good", identity: "user@example.com"}
+	ts := httptest.NewServer(accessMiddleware(v, testGraylogURL, graylog.NewClient("", "", "", false, time.Second), newServiceClient())(httpSrv))
+	defer ts.Close()
+
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"query":"level:ERROR"}}}`
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Cf-Access-Jwt-Assertion", "good")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", resp.StatusCode, respBody)
+	}
+	if !strings.Contains(string(respBody), "identity user@example.com") {
+		t.Errorf("the tool handler did not see the caller identity: %s", respBody)
+	}
+	want := `tool call: identity="user@example.com" graylog="service-account" tool="echo" arguments={"query":"level:ERROR"}` + "\n"
+	if audit.String() != want {
+		t.Errorf("audit log = %q, want %q", audit.String(), want)
+	}
 }

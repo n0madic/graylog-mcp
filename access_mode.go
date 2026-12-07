@@ -1,0 +1,153 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+	"github.com/n0madic/graylog-mcp/access"
+	"github.com/n0madic/graylog-mcp/config"
+	"github.com/n0madic/graylog-mcp/graylog"
+)
+
+// graylogTokenHeader carries the caller's own Graylog access token behind
+// Cloudflare Access, where Authorization holds the Access OAuth token.
+const graylogTokenHeader = "X-Graylog-Token"
+
+// maxAuditArgumentsSize bounds the tool arguments written per audit line: they
+// come from the caller, and a request body may hold up to maxRequestBodySize.
+const maxAuditArgumentsSize = 4 << 10
+
+// Which Graylog credentials served a request, as written to the audit log.
+const (
+	graylogAuthUserToken = "user-token"
+	graylogAuthService   = "service-account"
+)
+
+const (
+	// identityContextKey stores who called, as Cloudflare Access reported it.
+	identityContextKey contextKey = "access-identity"
+	// graylogAuthContextKey stores which Graylog credentials serve the request.
+	graylogAuthContextKey contextKey = "graylog-auth"
+)
+
+// identityFromContext returns the caller identity stored by accessMiddleware,
+// or "" when the request did not pass through it.
+func identityFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(identityContextKey).(string)
+	return id
+}
+
+// graylogAuthFromContext returns graylogAuthUserToken or graylogAuthService as
+// stored by accessMiddleware, or "" when the request did not pass through it.
+func graylogAuthFromContext(ctx context.Context) string {
+	kind, _ := ctx.Value(graylogAuthContextKey).(string)
+	return kind
+}
+
+// identityVerifier checks a Cloudflare Access application token and returns
+// who it was issued to. *access.Verifier implements it.
+type identityVerifier interface {
+	Verify(ctx context.Context, rawToken string) (string, error)
+}
+
+// newAccessHandler wraps next for Cloudflare Access mode (cfg.AccessAuth()):
+// accessMiddleware against the pinned GRAYLOG_URL, with the server's own
+// credentials as the service account when it has any.
+func newAccessHandler(cfg *config.Config, next http.Handler) (http.Handler, error) {
+	// authMiddleware checks a pinned URL on every request; check it once here.
+	if err := validateGraylogURL(cfg.GraylogURL); err != nil {
+		return nil, fmt.Errorf("invalid GRAYLOG_URL: %w", err)
+	}
+	verifier, err := access.NewVerifier(cfg.AccessTeamDomain, cfg.AccessAUD)
+	if err != nil {
+		return nil, err
+	}
+	var service *graylog.Client
+	if cfg.HasCredentials() {
+		service = newStaticClient(cfg)
+	}
+	return accessMiddleware(verifier, cfg.GraylogURL, httpBaseClient(cfg), service)(next), nil
+}
+
+// accessMiddleware admits only requests that carry a valid Cloudflare Access
+// application token. A request with the caller's own Graylog token in
+// X-Graylog-Token calls graylogURL with that token, so Graylog applies the
+// caller's permissions; a request without the header uses the service account,
+// or gets 403 when service is nil. A blank X-Graylog-Token is rejected rather
+// than served with the service account. The caller identity goes into the
+// context for the audit log. The Authorization header is ignored: behind Access
+// with Managed OAuth it holds an opaque Access token, and a Graylog token alone
+// must not bypass Access.
+func accessMiddleware(verifier identityVerifier, graylogURL string, base, service *graylog.Client) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
+
+			identity, err := verifier.Verify(r.Context(), r.Header.Get(access.Header))
+			if err != nil {
+				// RemoteAddr is the ingress; X-Forwarded-For is a hint only, the
+				// caller can set it when it bypasses the proxy.
+				fmt.Fprintf(os.Stderr, "access: rejected %s %s from %s (X-Forwarded-For %q): %q\n",
+					r.Method, r.URL.Path, r.RemoteAddr, r.Header.Get("X-Forwarded-For"), err.Error())
+				writeJSONError(w, "a valid Cloudflare Access token is required", http.StatusUnauthorized)
+				return
+			}
+
+			if r.Header.Get("X-Graylog-URL") != "" {
+				writeJSONError(w, "X-Graylog-URL is not allowed: server has a fixed Graylog URL", http.StatusBadRequest)
+				return
+			}
+
+			client, kind := service, graylogAuthService
+			if values := r.Header.Values(graylogTokenHeader); len(values) > 0 {
+				token := strings.TrimSpace(values[0])
+				if token == "" {
+					writeJSONError(w, graylogTokenHeader+" header is empty", http.StatusBadRequest)
+					return
+				}
+				client, kind = base.CloneWithAuth(graylogURL, token, "token"), graylogAuthUserToken
+			}
+			if client == nil {
+				// 403, not 401: the Access sign-in succeeded, and an MCP client
+				// answers 401 by signing in again instead of showing this message.
+				writeJSONError(w, graylogTokenHeader+" header with your Graylog access token is required", http.StatusForbidden)
+				return
+			}
+
+			ctx := context.WithValue(r.Context(), clientContextKey, client)
+			ctx = context.WithValue(ctx, identityContextKey, identity)
+			ctx = context.WithValue(ctx, graylogAuthContextKey, kind)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+// auditToolCall returns a hook that writes one line per tool call: who called,
+// which Graylog credentials served the call, which tool, and its arguments as
+// JSON, cut at maxAuditArgumentsSize. Values are quoted or JSON-encoded, so
+// caller input cannot forge log lines.
+func auditToolCall(w io.Writer) server.OnBeforeCallToolFunc {
+	return func(ctx context.Context, _ any, req *mcp.CallToolRequest) {
+		args, err := json.Marshal(req.Params.Arguments)
+		if err != nil {
+			args = []byte(`"<unencodable arguments>"`)
+		}
+		if size := len(args); size > maxAuditArgumentsSize {
+			cut := maxAuditArgumentsSize
+			for cut > 0 && !utf8.RuneStart(args[cut]) {
+				cut--
+			}
+			args = fmt.Appendf(args[:cut:cut], "...(truncated, %d bytes)", size)
+		}
+		fmt.Fprintf(w, "tool call: identity=%q graylog=%q tool=%q arguments=%s\n",
+			identityFromContext(ctx), graylogAuthFromContext(ctx), req.Params.Name, args)
+	}
+}
