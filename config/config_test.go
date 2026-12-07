@@ -1,89 +1,120 @@
 package config_test
 
 import (
-	"flag"
+	"bytes"
+	"context"
 	"os"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/n0madic/graylog-mcp/config"
+	"github.com/urfave/cli/v3"
 )
 
-// setupConfigTest resets the global flag state and strips test flags from os.Args
-// so that config.Load() can call flag.Parse() cleanly in each test.
-func setupConfigTest(t *testing.T) {
+var graylogEnvVars = []string{
+	"GRAYLOG_URL",
+	"GRAYLOG_USERNAME",
+	"GRAYLOG_PASSWORD",
+	"GRAYLOG_TOKEN",
+	"GRAYLOG_TLS_SKIP_VERIFY",
+	"GRAYLOG_TIMEOUT",
+	"GRAYLOG_MCP_TRANSPORT",
+	"GRAYLOG_MCP_HTTP_BIND",
+}
+
+// clearGraylogEnv unsets every configuration env var for the test, so the
+// developer's own environment cannot leak into it.
+func clearGraylogEnv(t *testing.T) {
 	t.Helper()
-	origArgs := os.Args
-	os.Args = os.Args[:1] // keep only the program name, drop test flags
-	t.Cleanup(func() { os.Args = origArgs })
-	flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
+	for _, key := range graylogEnvVars {
+		t.Setenv(key, "") // registers the restore on cleanup
+		os.Unsetenv(key)
+	}
+}
+
+// load parses args with the global flags and calls config.Load, as the root
+// command (oneShot=false) or a tool subcommand (oneShot=true) does.
+func load(t *testing.T, oneShot bool, args ...string) (*config.Config, error) {
+	t.Helper()
+	cfg, _, err := loadWithWarnings(t, oneShot, args...)
+	return cfg, err
+}
+
+// loadWithWarnings is load that also returns what Load wrote to the command's
+// ErrWriter.
+func loadWithWarnings(t *testing.T, oneShot bool, args ...string) (*config.Config, string, error) {
+	t.Helper()
+	var cfg *config.Config
+	var loadErr error
+	var stderr bytes.Buffer
+	cmd := &cli.Command{
+		Name:      "graylog-mcp",
+		Flags:     config.Flags(),
+		ErrWriter: &stderr,
+		Action: func(_ context.Context, cmd *cli.Command) error {
+			cfg, loadErr = config.Load(cmd, oneShot)
+			return nil
+		},
+	}
+	if err := cmd.Run(context.Background(), append([]string{"graylog-mcp"}, args...)); err != nil {
+		return nil, stderr.String(), err
+	}
+	return cfg, stderr.String(), loadErr
 }
 
 func TestLoad_InvalidTLSSkipVerify(t *testing.T) {
-	setupConfigTest(t)
+	clearGraylogEnv(t)
 	t.Setenv("GRAYLOG_TLS_SKIP_VERIFY", "yes")
-	_, err := config.Load()
-	if err == nil {
+	if _, err := load(t, false); err == nil {
 		t.Error("expected error for invalid GRAYLOG_TLS_SKIP_VERIFY value 'yes'")
 	}
 }
 
 func TestLoad_InvalidTimeout(t *testing.T) {
-	setupConfigTest(t)
+	clearGraylogEnv(t)
 	t.Setenv("GRAYLOG_TIMEOUT", "not-a-duration")
-	_, err := config.Load()
-	if err == nil {
+	if _, err := load(t, false); err == nil {
 		t.Error("expected error for invalid GRAYLOG_TIMEOUT value")
 	}
 }
 
 func TestLoad_StdioMissingCredentials(t *testing.T) {
-	setupConfigTest(t)
+	clearGraylogEnv(t)
 	t.Setenv("GRAYLOG_URL", "https://graylog.example.com")
 	t.Setenv("GRAYLOG_MCP_TRANSPORT", "stdio")
-	t.Setenv("GRAYLOG_TOKEN", "")
-	t.Setenv("GRAYLOG_USERNAME", "")
-	t.Setenv("GRAYLOG_PASSWORD", "")
-	t.Setenv("GRAYLOG_TLS_SKIP_VERIFY", "")
-	t.Setenv("GRAYLOG_TIMEOUT", "")
 
-	_, err := config.Load()
-	if err == nil {
+	if _, err := load(t, false); err == nil {
 		t.Error("expected error when stdio transport has no credentials")
 	}
 }
 
 func TestLoad_HTTPTransportNoURL(t *testing.T) {
-	setupConfigTest(t)
+	clearGraylogEnv(t)
 	t.Setenv("GRAYLOG_MCP_TRANSPORT", "http")
-	t.Setenv("GRAYLOG_URL", "")
-	t.Setenv("GRAYLOG_TOKEN", "")
-	t.Setenv("GRAYLOG_USERNAME", "")
-	t.Setenv("GRAYLOG_PASSWORD", "")
-	t.Setenv("GRAYLOG_TLS_SKIP_VERIFY", "")
-	t.Setenv("GRAYLOG_TIMEOUT", "")
 
-	_, err := config.Load()
-	if err != nil {
+	if _, err := load(t, false); err != nil {
 		t.Errorf("http transport without URL should succeed, got: %v", err)
 	}
 }
 
 func TestLoad_ValidTLSSkipVerify(t *testing.T) {
-	for _, val := range []string{"true", "false", "1", "0", "TRUE", "FALSE"} {
-		setupConfigTest(t)
+	for val, want := range map[string]bool{"true": true, "false": false, "1": true, "0": false, "TRUE": true, "FALSE": false} {
+		clearGraylogEnv(t)
 		t.Setenv("GRAYLOG_TLS_SKIP_VERIFY", val)
-		// Provide required fields so Load() succeeds past TLS check
+		// Provide required fields so Load() succeeds past the TLS check.
 		t.Setenv("GRAYLOG_URL", "https://graylog.example.com")
-		t.Setenv("GRAYLOG_MCP_TRANSPORT", "stdio")
 		t.Setenv("GRAYLOG_TOKEN", "mytoken")
-		t.Setenv("GRAYLOG_TIMEOUT", "")
 
-		_, err := config.Load()
+		cfg, err := load(t, false)
 		if err != nil {
 			t.Errorf("GRAYLOG_TLS_SKIP_VERIFY=%q should be valid, got: %v", val, err)
+			continue
 		}
-		// Reset flag CommandLine for next iteration
-		flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
+		if cfg.TLSSkipVerify != want {
+			t.Errorf("GRAYLOG_TLS_SKIP_VERIFY=%q: got %v, want %v", val, cfg.TLSSkipVerify, want)
+		}
 	}
 }
 
@@ -91,17 +122,150 @@ func TestLoad_ValidTLSSkipVerify(t *testing.T) {
 // write timeout, so clients that never read responses held connections forever.
 func TestLoad_HTTPTransportRejectsNonPositiveTimeout(t *testing.T) {
 	for _, timeout := range []string{"0s", "-5s"} {
-		setupConfigTest(t)
+		clearGraylogEnv(t)
 		t.Setenv("GRAYLOG_MCP_TRANSPORT", "http")
-		t.Setenv("GRAYLOG_URL", "")
-		t.Setenv("GRAYLOG_TOKEN", "")
-		t.Setenv("GRAYLOG_USERNAME", "")
-		t.Setenv("GRAYLOG_PASSWORD", "")
-		t.Setenv("GRAYLOG_TLS_SKIP_VERIFY", "")
 		t.Setenv("GRAYLOG_TIMEOUT", timeout)
 
-		if _, err := config.Load(); err == nil {
+		if _, err := load(t, false); err == nil {
 			t.Errorf("GRAYLOG_TIMEOUT=%s: expected an error in http transport", timeout)
+		}
+	}
+}
+
+func TestLoad_FlagOverridesEnv(t *testing.T) {
+	clearGraylogEnv(t)
+	t.Setenv("GRAYLOG_URL", "https://env.example.com")
+	t.Setenv("GRAYLOG_TOKEN", "env-token")
+
+	cfg, err := load(t, false, "--url", "https://flag.example.com")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.GraylogURL != "https://flag.example.com" {
+		t.Errorf("GraylogURL = %q, want the --url flag value", cfg.GraylogURL)
+	}
+	if cfg.Token != "env-token" {
+		t.Errorf("Token = %q, want the GRAYLOG_TOKEN value", cfg.Token)
+	}
+}
+
+// Regression: the warning compared --token with GRAYLOG_TOKEN, so a flag equal to
+// the exported env var (--token "$GRAYLOG_TOKEN") went into process listings
+// without a warning.
+func TestLoad_SecretFlagWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		args         []string
+		wantWarnings []string
+		wantPassword string
+		wantToken    string
+	}{
+		{name: "env only", wantPassword: "env-pass", wantToken: "env-token"},
+		{name: "flag equal to env", args: []string{"--token", "env-token"}, wantWarnings: []string{"--token"}, wantPassword: "env-pass", wantToken: "env-token"},
+		{name: "flags differ from env", args: []string{"--password", "flag-pass", "--token", "flag-token"}, wantWarnings: []string{"--password", "--token"}, wantPassword: "flag-pass", wantToken: "flag-token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearGraylogEnv(t)
+			t.Setenv("GRAYLOG_URL", "https://graylog.example.com")
+			t.Setenv("GRAYLOG_PASSWORD", "env-pass")
+			t.Setenv("GRAYLOG_TOKEN", "env-token")
+
+			cfg, warnings, err := loadWithWarnings(t, false, tc.args...)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.Password != tc.wantPassword || cfg.Token != tc.wantToken {
+				t.Errorf("password=%q token=%q, want %q and %q", cfg.Password, cfg.Token, tc.wantPassword, tc.wantToken)
+			}
+			for _, flag := range []string{"--password", "--token"} {
+				want := slices.Contains(tc.wantWarnings, flag)
+				if got := strings.Contains(warnings, "WARNING: "+flag+" passed via CLI flag"); got != want {
+					t.Errorf("%s warning printed = %v, want %v; stderr:\n%s", flag, got, want, warnings)
+				}
+			}
+		})
+	}
+}
+
+// The stdlib flag package accepted long flags with a single dash; the switch to
+// urfave/cli must keep that syntax working.
+func TestLoad_SingleDashLongFlags(t *testing.T) {
+	clearGraylogEnv(t)
+
+	cfg, err := load(t, false, "-url", "https://graylog.example.com", "-username", "admin", "-password", "secret", "-timeout", "5s", "-tls-skip-verify")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.GraylogURL != "https://graylog.example.com" || cfg.Username != "admin" || cfg.Password != "secret" {
+		t.Errorf("unexpected credentials: %+v", cfg)
+	}
+	if cfg.Timeout != 5*time.Second {
+		t.Errorf("Timeout = %s, want 5s", cfg.Timeout)
+	}
+	if !cfg.TLSSkipVerify {
+		t.Error("TLSSkipVerify = false, want true")
+	}
+}
+
+// Empty env vars mean "not set", as they did with os.Getenv defaults.
+func TestLoad_EmptyEnvKeepsDefaults(t *testing.T) {
+	clearGraylogEnv(t)
+	t.Setenv("GRAYLOG_URL", "https://graylog.example.com")
+	t.Setenv("GRAYLOG_TOKEN", "mytoken")
+	t.Setenv("GRAYLOG_MCP_TRANSPORT", "")
+	t.Setenv("GRAYLOG_MCP_HTTP_BIND", "")
+	t.Setenv("GRAYLOG_TIMEOUT", "")
+	t.Setenv("GRAYLOG_TLS_SKIP_VERIFY", "")
+
+	cfg, err := load(t, false)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Transport != "stdio" {
+		t.Errorf("Transport = %q, want stdio", cfg.Transport)
+	}
+	if cfg.Bind != "0.0.0.0:8090" {
+		t.Errorf("Bind = %q, want 0.0.0.0:8090", cfg.Bind)
+	}
+	if cfg.Timeout != 30*time.Second {
+		t.Errorf("Timeout = %s, want 30s", cfg.Timeout)
+	}
+	if cfg.TLSSkipVerify {
+		t.Error("TLSSkipVerify = true, want false")
+	}
+}
+
+// A one-shot tool call never starts a server, so the transport settings (the
+// Docker image sets GRAYLOG_MCP_TRANSPORT=http) must not affect it.
+func TestLoad_OneShotIgnoresTransport(t *testing.T) {
+	for _, transport := range []string{"http", "bogus"} {
+		clearGraylogEnv(t)
+		t.Setenv("GRAYLOG_URL", "https://graylog.example.com")
+		t.Setenv("GRAYLOG_TOKEN", "mytoken")
+		t.Setenv("GRAYLOG_MCP_TRANSPORT", transport)
+		t.Setenv("GRAYLOG_TIMEOUT", "0s")
+
+		if _, err := load(t, true); err != nil {
+			t.Errorf("transport %q: one-shot call should succeed, got: %v", transport, err)
+		}
+	}
+}
+
+// A one-shot tool call needs a static client whatever the transport.
+func TestLoad_OneShotRequiresStaticAuth(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"no url":         {"GRAYLOG_TOKEN": "mytoken"},
+		"no credentials": {"GRAYLOG_URL": "https://graylog.example.com"},
+		"username only":  {"GRAYLOG_URL": "https://graylog.example.com", "GRAYLOG_USERNAME": "admin"},
+	} {
+		clearGraylogEnv(t)
+		t.Setenv("GRAYLOG_MCP_TRANSPORT", "http")
+		for k, v := range env {
+			t.Setenv(k, v)
+		}
+
+		if _, err := load(t, true); err == nil {
+			t.Errorf("%s: expected an error for a one-shot call", name)
 		}
 	}
 }

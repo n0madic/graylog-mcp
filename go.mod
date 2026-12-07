@@ -5,6 +5,7 @@ go 1.25.0
 require (
 	github.com/mark3labs/mcp-go v0.44.0
 	github.com/n0madic/go-ulp v0.0.0-20260227213731-103b65ec7806
+	github.com/urfave/cli/v3 v3.14.0
 )
 
 require (

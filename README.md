@@ -15,6 +15,7 @@ Single binary, zero runtime dependencies. Written in Go.
 - **Field discovery** to explore available log fields
 - **Stream listing** to browse available Graylog streams
 - **Automatic response fitting** to keep results within LLM context limits
+- **CLI mode** to run any tool once from a terminal or script, without an MCP client
 
 ## Installation
 
@@ -47,21 +48,22 @@ docker run --rm -p 8090:8090 ghcr.io/n0madic/graylog-mcp:latest
 
 The container defaults to `GRAYLOG_MCP_TRANSPORT=http` and listens on `0.0.0.0:8090`.
 Override `GRAYLOG_MCP_TRANSPORT=stdio` if you need stdio mode inside the container.
+Pass a tool name to run it once instead (see [CLI mode](#cli-mode)).
 
 ## Configuration
 
-The server is configured via environment variables or CLI flags. CLI flags take precedence over environment variables.
+The server is configured via environment variables or CLI flags. CLI flags take precedence over environment variables. `graylog-mcp --help` lists the flags with their environment variables.
 
 | Environment variable | CLI flag | Required | Default | Description |
 |---|---|---|---|---|
-| `GRAYLOG_URL` | `--url` | stdio: yes; http: no | - | Graylog base URL (http mode: if set, the URL is pinned and `X-Graylog-URL` is rejected; if unset, every request must send `X-Graylog-URL`) |
+| `GRAYLOG_URL` | `--url` | stdio, CLI: yes; http: no | - | Graylog base URL (http mode: if set, the URL is pinned and `X-Graylog-URL` is rejected; if unset, every request must send `X-Graylog-URL`) |
 | `GRAYLOG_USERNAME` | `--username` | If no token | - | Username for Basic Auth |
 | `GRAYLOG_PASSWORD` | `--password` | If no token | - | Password for Basic Auth |
 | `GRAYLOG_TOKEN` | `--token` | If no credentials | - | API access token |
 | `GRAYLOG_TLS_SKIP_VERIFY` | `--tls-skip-verify` | No | `false` | Skip TLS certificate verification |
 | `GRAYLOG_TIMEOUT` | `--timeout` | No | `30s` | HTTP request timeout (must be positive in http transport: it also sizes the server's write timeout) |
-| `GRAYLOG_MCP_TRANSPORT` | `--transport` | No | `stdio` | Transport: `stdio` or `http` |
-| `GRAYLOG_MCP_HTTP_BIND` | `--bind` | No | `0.0.0.0:8090` | HTTP listen address (http transport only) |
+| `GRAYLOG_MCP_TRANSPORT` | `--transport` | No | `stdio` | Transport: `stdio` or `http` (ignored in CLI mode) |
+| `GRAYLOG_MCP_HTTP_BIND` | `--bind` | No | `0.0.0.0:8090` | HTTP listen address (http transport only; ignored in CLI mode) |
 
 ### Authentication
 
@@ -122,6 +124,33 @@ Recommendations:
 - Restrict network access to the service (VPN or IP allowlist). It forwards authentication attempts to Graylog and has no rate limiting of its own — add it at the proxy if the service is widely reachable.
 - Make sure the proxy does not log the `Authorization` header.
 - Use per-user tokens with minimal Graylog permissions rather than a shared admin account.
+
+## CLI mode
+
+Every tool can also run once from a terminal or a script, without an MCP client: pass the tool name as a subcommand and its parameters as flags. The result is the JSON the tool returns to an LLM, pretty-printed to stdout.
+
+```bash
+export GRAYLOG_URL=https://graylog.example.com
+export GRAYLOG_TOKEN=your_access_token_here
+
+graylog-mcp search_logs --query 'level:ERROR AND service:auth' --range 3600 --limit 20
+graylog-mcp search_logs --query FAIL --extract_templates
+graylog-mcp aggregate_logs --query '*' --metrics count --group_by source --range 3600
+graylog-mcp list_streams --title_filter prod | jq -r '.streams[].id'
+graylog-mcp get_log_context --message_id <_id> --index <index> --before 10 --after 10
+```
+
+- `graylog-mcp help` lists the tools; `graylog-mcp help <tool>` (or `graylog-mcp <tool> --help`) shows the tool's flags. Help works without any Graylog settings.
+- Flags map one-to-one to the tool parameters described in [Tools](#tools); flags you leave out keep the tool defaults.
+- Global flags (`--url`, `--token`, ...) and their environment variables work as in stdio mode and can go before or after the tool name. A Graylog URL and credentials are required; `GRAYLOG_MCP_TRANSPORT` and `GRAYLOG_MCP_HTTP_BIND` are ignored.
+- Responses are fitted to 50 KB like MCP responses (see [Response fitting](#response-fitting)). For the next page pass `next_offset` as `--offset`, together with `--from`/`--to` from the previous response.
+- The exit status is `0` on success and `1` on any error (invalid flags, Graylog or tool error); the error message goes to stderr.
+
+With Docker (the image defaults to http transport, which CLI mode ignores):
+
+```bash
+docker run --rm -e GRAYLOG_URL -e GRAYLOG_TOKEN ghcr.io/n0madic/graylog-mcp:latest search_logs --query FAIL
+```
 
 ## Usage with Claude Desktop
 

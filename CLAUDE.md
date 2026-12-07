@@ -2,7 +2,7 @@
 
 ## What is this project
 
-MCP (Model Context Protocol) server that gives LLMs the ability to search and retrieve logs from Graylog via its REST API. The server runs over stdio transport and is meant to be used with Claude Desktop, Claude Code, or any MCP-compatible client.
+MCP (Model Context Protocol) server that gives LLMs the ability to search and retrieve logs from Graylog via its REST API. The server runs over stdio transport and is meant to be used with Claude Desktop, Claude Code, or any MCP-compatible client. Each tool can also run once as a CLI subcommand (`graylog-mcp search_logs --query FAIL`).
 
 Written in Go. Single binary, zero runtime dependencies.
 
@@ -27,6 +27,11 @@ export GRAYLOG_TOKEN=your_access_token_here
 ./graylog-mcp --url https://graylog.example.com --username admin --password secret
 ./graylog-mcp --url https://graylog.example.com --token your_access_token_here
 
+# One-shot tool call (CLI mode): JSON result on stdout, exit 1 on error
+./graylog-mcp search_logs --query FAIL --range 3600 --limit 20
+./graylog-mcp help                 # list tools
+./graylog-mcp help search_logs     # tool flags (same as: search_logs --help)
+
 # Verify
 go vet ./...
 go build ./...
@@ -37,8 +42,9 @@ Verify changes compile with `go build ./...`, pass `go vet ./...`, and `go test 
 ## Project structure
 
 ```
-main.go                      Entry point: config -> client -> MCP server -> stdio or Streamable HTTP (authMiddleware, httpBaseClient, SSRF validation)
-config/config.go             Env vars + CLI flags parsing, fail-fast validation
+main.go                      Entry point: newApp().Run; runServer (stdio or Streamable HTTP: authMiddleware, httpBaseClient, SSRF validation), newStaticClient
+cli.go                       Command line (urfave/cli v3): root command runs the server, one subcommand per tool (toolCommand, flags from the tool's InputSchema)
+config/config.go             Global flags with env var sources (Flags), Load(cmd, oneShot) validation
 graylog/
   types.go                   API types: SearchParams, Message (custom JSON), Stream, Field, APIError, Scripting API types
   client.go                  HTTP client: Basic Auth, search (Views API), aggregate (Scripting API), streams, fields, message
@@ -52,15 +58,16 @@ tools/
   list_fields.go             list_fields tool (optional name substring filter, sorted []string output — no types, API doesn't return them)
   get_log_context.go         get_log_context tool (fetches messages before/after a target by timestamp, optional stream_id filter)
   aggregate_logs.go          aggregate_logs tool (Scripting API aggregations: count, avg, min, max, percentile, etc. with group_by)
-  register.go                RegisterAll — wires all 5 tools to MCP server
+  register.go                All — the 5 tools with their handlers (used by the MCP server and the CLI); RegisterAll adds them to the MCP server
 ```
 
 ## Architecture & data flow
 
 ```
 main.go
-  config.Load()           parse env/flags, fail if GRAYLOG_URL + auth missing
-  graylog.NewClient()     HTTP client with Basic Auth (credentials or token), TLS config, timeout
+  newApp().Run()          urfave/cli parses global flags (env var sources); no subcommand -> root Action
+  config.Load(cmd, false) validate, fail if GRAYLOG_URL + auth missing
+  newStaticClient()       HTTP client with Basic Auth (credentials or token), TLS config, timeout
   server.NewMCPServer()   MCP server from mark3labs/mcp-go
   tools.RegisterAll()     register all 5 tools with handlers that close over the client
   server.ServeStdio()     blocks, reads JSON-RPC from stdin, writes to stdout
@@ -76,6 +83,15 @@ main.go
   NewStreamableHTTPServer stateless, endpoint /mcp, no TLS (expects a TLS-terminating proxy)
 ```
 
+CLI mode (a tool name as subcommand):
+
+```
+cli.go
+  toolCommand(st)         subcommand per tools.All(clientFromContext) entry, one flag per schema property
+  config.Load(cmd, true)  transport/bind ignored; GRAYLOG_URL + auth required
+  runTool()               static client into the context (clientContextKey), handler call, indented JSON to stdout
+```
+
 Each tool handler:
 1. Extracts params from `request.Params.Arguments` (a `map[string]any`)
 2. Validates required params, returns `toolError()` (IsError: true) for validation failures
@@ -89,7 +105,7 @@ Each tool handler:
 - API errors (`*graylog.APIError`) are type-asserted and returned as `toolError()` with status/path/body
 - Network/parse errors are returned as `toolError("descriptive message: " + err.Error())`
 - Tool handlers always return `(*mcp.CallToolResult, nil)` — never `(nil, error)`
-- Config validation is fail-fast: missing required env/flags cause immediate `os.Exit(1)`
+- Config validation is fail-fast: `config.Load` errors (and unparsable env values, reported by urfave/cli) are returned from the command, `main` prints them and exits 1
 
 ### Parameter access
 - All tool params come from `request.Params.Arguments` (`map[string]any`)
@@ -163,11 +179,22 @@ Each tool handler:
 - `get_log_context` always deduplicates by message ID and overfetches to fill context windows
 - `messages_before` is chronological, so the messages closest to the target are at the end: both the `before` cut and `reduceMsgs` keep the tail of `messages_before` and the head of `messages_after`
 
+### CLI mode
+- `cli.go` builds the command line with `github.com/urfave/cli/v3`; tool subcommands are generated from `tools.All` — never hand-write a CLI command for a tool
+- Schema property types map to flags: `string` → `StringFlag`, `number` → `FloatFlag`, `boolean` → `BoolFlag`; any other type makes `newApp` fail (a test covers every tool). Required properties become required flags, marked `(required)` in help
+- Only flags that were set (`cmd.IsSet`) go into `Arguments`, so handlers apply their own defaults; numbers arrive as `float64`, as from a JSON client
+- Global flags are persistent: they work before or after the tool name. Tool parameter names must not collide with global flag names (tested)
+- The tool gets its client through `clientFromContext`, the same `ClientFunc` as http transport
+- The result is the unchanged tool response (50 KB fitting included), pretty-printed with `json.Indent`, with the `<`, `>`, `&` that `json.Marshal` escaped written back as characters (`unescapeHTML`); a tool error (`IsError`) becomes the command error → stderr, exit 1
+- `OnUsageError: usageError` stops urfave/cli from printing errors and help itself, so `main` prints each error once
+- Only `runTool` installs `signal.NotifyContext`: a process-wide handler would stop Ctrl-C from ending the http server
+- Help (`help`, `--help`) runs before any `Action`, so it works without Graylog settings
+
 ## MCP SDK
 
 Uses `github.com/mark3labs/mcp-go` v0.44.0:
 - `server.NewMCPServer(name, version, opts...)` — creates server
-- `s.AddTool(tool, handler)` — registers a tool
+- `s.AddTool(tool, handler)` / `s.AddTools(server.ServerTool{Tool, Handler}...)` — registers tools
 - `mcp.NewTool(name, opts...)` — defines tool schema with `mcp.WithString/WithNumber/WithBoolean`
 - `mcp.Required()`, `mcp.Description()` — parameter options
 - `server.ServeStdio(s)` — stdio transport
@@ -177,8 +204,8 @@ Uses `github.com/mark3labs/mcp-go` v0.44.0:
 
 1. Create `tools/new_tool.go` with:
    - `newToolNameTool() mcp.Tool` — tool definition with params
-   - `newToolNameHandler(client *graylog.Client) func(ctx, request) (*mcp.CallToolResult, error)` — handler factory
-2. Register in `tools/register.go`: `s.AddTool(newToolNameTool(), newToolNameHandler(client))`
+   - `newToolNameHandler(getClient ClientFunc) func(ctx, request) (*mcp.CallToolResult, error)` — handler factory
+2. Add it to `All` in `tools/register.go`: `{Tool: newToolNameTool(), Handler: newToolNameHandler(getClient)}` — this registers it with the MCP server and adds the CLI subcommand
 3. If new Graylog API endpoint needed, add method to `graylog/client.go` and types to `graylog/types.go`
 
 Follow the pattern of existing tools — each file is self-contained with tool definition + handler.
@@ -194,16 +221,16 @@ Follow the pattern of existing tools — each file is self-contained with tool d
 
 | Env var | CLI flag | Required | Default | Description |
 |---------|----------|----------|---------|-------------|
-| `GRAYLOG_URL` | `--url` | stdio: yes; http: no | — | Graylog base URL (http mode: if set, pinned — `X-Graylog-URL` is rejected; if unset, `X-Graylog-URL` is required per request) |
-| `GRAYLOG_USERNAME` | `--username` | stdio only, if no token | — | Basic auth username |
-| `GRAYLOG_PASSWORD` | `--password` | stdio only, if no token | — | Basic auth password |
-| `GRAYLOG_TOKEN` | `--token` | stdio only, if no user/pass | — | API access token (alternative to username/password) |
+| `GRAYLOG_URL` | `--url` | stdio, CLI: yes; http: no | — | Graylog base URL (http mode: if set, pinned — `X-Graylog-URL` is rejected; if unset, `X-Graylog-URL` is required per request) |
+| `GRAYLOG_USERNAME` | `--username` | stdio and CLI, if no token | — | Basic auth username |
+| `GRAYLOG_PASSWORD` | `--password` | stdio and CLI, if no token | — | Basic auth password |
+| `GRAYLOG_TOKEN` | `--token` | stdio and CLI, if no user/pass | — | API access token (alternative to username/password) |
 | `GRAYLOG_TLS_SKIP_VERIFY` | `--tls-skip-verify` | no | false | Skip TLS verification |
 | `GRAYLOG_TIMEOUT` | `--timeout` | no | 30s | HTTP request timeout (must be positive in http transport) |
-| `GRAYLOG_MCP_TRANSPORT` | `--transport` | no | stdio | Transport: `stdio` or `http` |
+| `GRAYLOG_MCP_TRANSPORT` | `--transport` | no | stdio | Transport: `stdio` or `http` (ignored in CLI mode) |
 | `GRAYLOG_MCP_HTTP_BIND` | `--bind` | no | 0.0.0.0:8090 | HTTP listen address (http transport only) |
 
-CLI flags override env vars.
+Flags are declared in `config.Flags()` with `cli.EnvVars` sources. CLI flags override env vars. Both `-url` and `--url` work. An empty env var means "not set": urfave/cli reads it as an empty string, so `Load` restores the `transport`/`bind` defaults. `--password`/`--token` are the exception: they have no `Sources`, `Load` reads `GRAYLOG_PASSWORD`/`GRAYLOG_TOKEN` itself when the flag is not set (`secret`), so a set flag always came from the command line and gets the process-listing warning (urfave/cli does not expose a value's source; comparing with the env var missed `--token "$GRAYLOG_TOKEN"`). `Load` writes warnings to the root command's `ErrWriter`.
 
 ### Authentication modes
 

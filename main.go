@@ -61,12 +61,18 @@ func clientFromContext(ctx context.Context) *graylog.Client {
 }
 
 func main() {
-	cfg, err := config.Load()
+	app, err := newApp(os.Stdout, os.Stderr)
+	if err == nil {
+		err = app.Run(context.Background(), os.Args)
+	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Configuration error: %v\n", err)
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
 
+// runServer serves MCP over the configured transport until it fails.
+func runServer(cfg *config.Config) error {
 	s := server.NewMCPServer(
 		"graylog-mcp",
 		"1.0.0",
@@ -100,26 +106,28 @@ func main() {
 			IdleTimeout:       120 * time.Second,
 		}
 		if err := srv.ListenAndServe(); err != nil {
-			fmt.Fprintf(os.Stderr, "HTTP server error: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("HTTP server error: %w", err)
 		}
-		return
+		return nil
 	}
 
 	// stdio mode: static client from startup credentials.
-	var client *graylog.Client
-	if cfg.Token != "" {
-		client = graylog.NewClient(cfg.GraylogURL, cfg.Token, "token", cfg.TLSSkipVerify, cfg.Timeout)
-	} else {
-		client = graylog.NewClient(cfg.GraylogURL, cfg.Username, cfg.Password, cfg.TLSSkipVerify, cfg.Timeout)
-	}
-
+	client := newStaticClient(cfg)
 	tools.RegisterAll(s, func(_ context.Context) *graylog.Client { return client })
 
 	if err := server.ServeStdio(s); err != nil {
-		fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("stdio server error: %w", err)
 	}
+	return nil
+}
+
+// newStaticClient builds the Graylog client from startup credentials, used by
+// the stdio server and one-shot tool calls. A token takes precedence.
+func newStaticClient(cfg *config.Config) *graylog.Client {
+	if cfg.Token != "" {
+		return graylog.NewClient(cfg.GraylogURL, cfg.Token, "token", cfg.TLSSkipVerify, cfg.Timeout)
+	}
+	return graylog.NewClient(cfg.GraylogURL, cfg.Username, cfg.Password, cfg.TLSSkipVerify, cfg.Timeout)
 }
 
 // httpWriteTimeout returns the HTTP server write timeout for a given Graylog

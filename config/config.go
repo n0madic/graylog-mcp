@@ -1,12 +1,18 @@
 package config
 
 import (
-	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
-	"strconv"
 	"time"
+
+	"github.com/urfave/cli/v3"
+)
+
+const (
+	defaultTransport = "stdio"
+	defaultBind      = "0.0.0.0:8090"
 )
 
 type Config struct {
@@ -20,67 +26,62 @@ type Config struct {
 	Bind          string // HTTP listen address, e.g. "0.0.0.0:8090"
 }
 
-func Load() (*Config, error) {
-	cfg := &Config{}
+// Secret flags have no env Sources: Load reads their env vars itself, so a set
+// secret flag was given on the command line, where it shows in process listings.
+// The help states their env vars as urfave/cli does for the other flags.
+const (
+	passwordEnv = "GRAYLOG_PASSWORD"
+	tokenEnv    = "GRAYLOG_TOKEN"
+)
 
-	flag.StringVar(&cfg.GraylogURL, "url", os.Getenv("GRAYLOG_URL"), "Graylog base URL")
-	flag.StringVar(&cfg.Username, "username", os.Getenv("GRAYLOG_USERNAME"), "Graylog username")
-	flag.StringVar(&cfg.Password, "password", os.Getenv("GRAYLOG_PASSWORD"), "Graylog password")
-	flag.StringVar(&cfg.Token, "token", os.Getenv("GRAYLOG_TOKEN"), "Graylog API access token (alternative to username/password)")
-	var tlsSkipVerifyDefault bool
-	if v := os.Getenv("GRAYLOG_TLS_SKIP_VERIFY"); v != "" {
-		parsed, err := strconv.ParseBool(v)
-		if err != nil {
-			return nil, fmt.Errorf("invalid GRAYLOG_TLS_SKIP_VERIFY %q: must be true/false/1/0", v)
-		}
-		tlsSkipVerifyDefault = parsed
+// Flags returns the global flags. Every flag can also be set from its env var;
+// a flag on the command line takes precedence. Tool subcommands inherit them.
+func Flags() []cli.Flag {
+	return []cli.Flag{
+		&cli.StringFlag{Name: "url", Usage: "Graylog base URL", Sources: cli.EnvVars("GRAYLOG_URL")},
+		&cli.StringFlag{Name: "username", Usage: "Graylog username", Sources: cli.EnvVars("GRAYLOG_USERNAME")},
+		&cli.StringFlag{Name: "password", Usage: "Graylog password [$" + passwordEnv + "]"},
+		&cli.StringFlag{Name: "token", Usage: "Graylog API access token (alternative to username/password) [$" + tokenEnv + "]"},
+		&cli.BoolFlag{Name: "tls-skip-verify", Usage: "Skip TLS certificate verification", Sources: cli.EnvVars("GRAYLOG_TLS_SKIP_VERIFY")},
+		&cli.DurationFlag{Name: "timeout", Value: 30 * time.Second, Usage: "HTTP request timeout", Sources: cli.EnvVars("GRAYLOG_TIMEOUT")},
+		&cli.StringFlag{Name: "transport", Value: defaultTransport, Usage: `Transport type: "stdio" or "http" (server only)`, Sources: cli.EnvVars("GRAYLOG_MCP_TRANSPORT")},
+		&cli.StringFlag{Name: "bind", Value: defaultBind, Usage: "HTTP listen address (http transport only)", Sources: cli.EnvVars("GRAYLOG_MCP_HTTP_BIND")},
 	}
-	flag.BoolVar(&cfg.TLSSkipVerify, "tls-skip-verify", tlsSkipVerifyDefault, "Skip TLS certificate verification")
+}
 
-	transportDefault := os.Getenv("GRAYLOG_MCP_TRANSPORT")
-	if transportDefault == "" {
-		transportDefault = "stdio"
+// Load reads the global flags of cmd and validates them. A one-shot tool call
+// never starts a server: it ignores the transport settings and needs a Graylog
+// URL and credentials. The server is validated per transport.
+func Load(cmd *cli.Command, oneShot bool) (*Config, error) {
+	warnings := cmd.Root().ErrWriter
+	cfg := &Config{
+		GraylogURL:    cmd.String("url"),
+		Username:      cmd.String("username"),
+		Password:      secret(cmd, "password", passwordEnv, warnings),
+		Token:         secret(cmd, "token", tokenEnv, warnings),
+		TLSSkipVerify: cmd.Bool("tls-skip-verify"),
+		Timeout:       cmd.Duration("timeout"),
+		Transport:     cmd.String("transport"),
+		Bind:          cmd.String("bind"),
 	}
-	flag.StringVar(&cfg.Transport, "transport", transportDefault, `Transport type: "stdio" or "http"`)
-
-	bindDefault := os.Getenv("GRAYLOG_MCP_HTTP_BIND")
-	if bindDefault == "" {
-		bindDefault = "0.0.0.0:8090"
+	// An empty env var means "not set", but urfave/cli reads it as an empty string.
+	if cfg.Transport == "" {
+		cfg.Transport = defaultTransport
 	}
-	flag.StringVar(&cfg.Bind, "bind", bindDefault, `HTTP listen address (http transport only), e.g. "0.0.0.0:8090"`)
-
-	defaultTimeout := 30 * time.Second
-	if t := os.Getenv("GRAYLOG_TIMEOUT"); t != "" {
-		parsed, err := time.ParseDuration(t)
-		if err != nil {
-			return nil, fmt.Errorf("invalid GRAYLOG_TIMEOUT %q: %w", t, err)
-		}
-		defaultTimeout = parsed
+	if cfg.Bind == "" {
+		cfg.Bind = defaultBind
 	}
-	flag.DurationVar(&cfg.Timeout, "timeout", defaultTimeout, "HTTP request timeout")
 
-	flag.Parse()
+	httpServer := !oneShot && cfg.Transport == "http"
 
-	// Warn if secrets are passed via CLI flags (visible in process listings)
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "password" || f.Name == "token" {
-			fmt.Fprintf(os.Stderr, "WARNING: --%s passed via CLI flag; visible in process listings. Prefer environment variables.\n", f.Name)
-		}
-	})
-
-	if cfg.Transport != "stdio" && cfg.Transport != "http" {
+	if !oneShot && cfg.Transport != "stdio" && cfg.Transport != "http" {
 		return nil, fmt.Errorf("invalid transport %q: must be \"stdio\" or \"http\"", cfg.Transport)
 	}
 
 	// In http transport the timeout also sizes the HTTP server's write timeout,
 	// which must stay finite.
-	if cfg.Transport == "http" && cfg.Timeout <= 0 {
+	if httpServer && cfg.Timeout <= 0 {
 		return nil, fmt.Errorf("GRAYLOG_TIMEOUT must be positive in http transport, got %s", cfg.Timeout)
-	}
-
-	// In http transport, GRAYLOG_URL can be omitted and supplied per-request via X-Graylog-URL header.
-	if cfg.GraylogURL == "" && cfg.Transport == "stdio" {
-		return nil, fmt.Errorf("GRAYLOG_URL is required (env or --url flag)")
 	}
 
 	if cfg.GraylogURL != "" {
@@ -94,21 +95,44 @@ func Load() (*Config, error) {
 	}
 
 	if cfg.TLSSkipVerify {
-		fmt.Fprintf(os.Stderr, "WARNING: TLS certificate verification is disabled. Credentials may be vulnerable to interception.\n")
+		fmt.Fprintf(warnings, "WARNING: TLS certificate verification is disabled. Credentials may be vulnerable to interception.\n")
 	}
 
-	// In http transport, credentials are provided per-request via Authorization header.
-	// In stdio transport, static credentials are required at startup.
-	if cfg.Transport == "http" && (cfg.Token != "" || cfg.Username != "" || cfg.Password != "") {
-		fmt.Fprintf(os.Stderr, "WARNING: Graylog token or username/password are ignored in http transport mode; credentials are provided per-request via the Authorization header.\n")
-	}
-	if cfg.Transport == "stdio" {
-		hasToken := cfg.Token != ""
-		hasCredentials := cfg.Username != "" && cfg.Password != ""
-		if !hasToken && !hasCredentials {
-			return nil, fmt.Errorf("authentication required: set GRAYLOG_TOKEN (env or --token flag) or both GRAYLOG_USERNAME and GRAYLOG_PASSWORD")
+	// In http transport, credentials are provided per-request via the Authorization
+	// header and GRAYLOG_URL can be supplied per-request via X-Graylog-URL. The stdio
+	// server and one-shot tool calls build one client from startup configuration.
+	if httpServer {
+		if cfg.Token != "" || cfg.Username != "" || cfg.Password != "" {
+			fmt.Fprintf(warnings, "WARNING: Graylog token or username/password are ignored in http transport mode; credentials are provided per-request via the Authorization header.\n")
 		}
+		return cfg, nil
 	}
-
+	if err := cfg.validateStaticAuth(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
+}
+
+// secret returns the value of a secret flag, or of its env var when the flag is
+// not set. The flag has no env Sources, so a set flag was given on the command
+// line, where its value shows in process listings: that gets a warning.
+func secret(cmd *cli.Command, flag, env string, warnings io.Writer) string {
+	if !cmd.IsSet(flag) {
+		return os.Getenv(env)
+	}
+	fmt.Fprintf(warnings, "WARNING: --%s passed via CLI flag; visible in process listings. Prefer environment variables.\n", flag)
+	return cmd.String(flag)
+}
+
+// validateStaticAuth checks what a client built from startup configuration needs.
+func (c *Config) validateStaticAuth() error {
+	if c.GraylogURL == "" {
+		return fmt.Errorf("GRAYLOG_URL is required (env or --url flag)")
+	}
+	hasToken := c.Token != ""
+	hasCredentials := c.Username != "" && c.Password != ""
+	if !hasToken && !hasCredentials {
+		return fmt.Errorf("authentication required: set GRAYLOG_TOKEN (env or --token flag) or both GRAYLOG_USERNAME and GRAYLOG_PASSWORD")
+	}
+	return nil
 }
