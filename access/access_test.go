@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -211,8 +212,45 @@ func TestVerifyRejects(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			v := newVerifier(t, srv.URL)
-			if id, err := v.Verify(context.Background(), tt.token()); err == nil {
-				t.Errorf("Verify accepted the token (identity %q)", id)
+			id, err := v.Verify(context.Background(), tt.token())
+			if err == nil {
+				t.Fatalf("Verify accepted the token (identity %q)", id)
+			}
+			// The keys were reachable: an invalid token must not look like a
+			// server-side failure.
+			if errors.Is(err, access.ErrKeysUnavailable) {
+				t.Errorf("Verify reported unavailable keys for an invalid token: %v", err)
+			}
+		})
+	}
+}
+
+// Regression: when the signing keys could not be fetched (a NetworkPolicy
+// blocked egress to <team>.cloudflareaccess.com), Verify reported an invalid
+// token, so the server answered 401 and MCP clients looped through sign-in.
+func TestVerifyReportsUnavailableKeys(t *testing.T) {
+	k := newSigningKey(t, "k1")
+	tests := map[string]func(t *testing.T) string{
+		"unreachable": func(t *testing.T) string {
+			srv := httptest.NewServer(http.NotFoundHandler())
+			srv.Close()
+			return srv.URL
+		},
+		"error status": func(t *testing.T) string {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "upstream failure", http.StatusBadGateway)
+			}))
+			t.Cleanup(srv.Close)
+			return srv.URL
+		},
+	}
+	for name, teamDomain := range tests {
+		t.Run(name, func(t *testing.T) {
+			team := teamDomain(t)
+			v := newVerifier(t, team)
+			_, err := v.Verify(context.Background(), sign(t, k, "RS256", userClaims(team)))
+			if !errors.Is(err, access.ErrKeysUnavailable) {
+				t.Fatalf("Verify error = %v, want ErrKeysUnavailable", err)
 			}
 		})
 	}

@@ -90,6 +90,51 @@ func TestOversizedResponseReturnsExplicitError(t *testing.T) {
 	})
 }
 
+// A 401 error carries the client's hint, which says which credentials Graylog
+// rejected; other statuses and clients without a hint get none.
+func TestUnauthorizedHint(t *testing.T) {
+	const hint = "the token was rejected"
+	tests := []struct {
+		name     string
+		status   int
+		hinted   bool
+		wantHint string
+	}{
+		{"401 with hint", http.StatusUnauthorized, true, hint},
+		{"403 with hint", http.StatusForbidden, true, ""},
+		{"401 without hint", http.StatusUnauthorized, false, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotUser string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotUser, _, _ = r.BasicAuth()
+				w.WriteHeader(tt.status)
+			}))
+			defer srv.Close()
+
+			c := NewClient(srv.URL, "user", "pass", false, 10*time.Second)
+			if tt.hinted {
+				c = c.WithUnauthorizedHint(hint)
+			}
+			_, err := c.GetStreams(context.Background())
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != tt.status {
+				t.Fatalf("expected *APIError with status %d, got %v", tt.status, err)
+			}
+			if gotUser != "user" {
+				t.Errorf("Graylog got user %q, want the client's credentials", gotUser)
+			}
+			if apiErr.Hint != tt.wantHint {
+				t.Errorf("Hint = %q, want %q", apiErr.Hint, tt.wantHint)
+			}
+			if shown := strings.Contains(err.Error(), hint); shown != (tt.wantHint != "") {
+				t.Errorf("error %q: hint shown = %v", err, shown)
+			}
+		})
+	}
+}
+
 // Regression: url.PathEscape keeps "." and "..", and url.JoinPath resolves them,
 // so index=".." turned /api/messages/../X into a request to /api/X.
 func TestGetMessageRejectsDotSegments(t *testing.T) {

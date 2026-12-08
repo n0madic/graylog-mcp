@@ -32,6 +32,8 @@ type Client struct {
 	username   string
 	password   string
 	httpClient *http.Client
+	// unauthorizedHint goes into every 401 *APIError of this client.
+	unauthorizedHint string
 }
 
 func NewClient(baseURL, username, password string, tlsSkipVerify bool, timeout time.Duration) *Client {
@@ -126,6 +128,14 @@ func (c *Client) CloneWithAuth(baseURL, username, password string) *Client {
 	}
 }
 
+// WithUnauthorizedHint returns a copy of c whose 401 errors (*APIError) carry
+// hint, which tells the caller which credentials Graylog rejected.
+func (c *Client) WithUnauthorizedHint(hint string) *Client {
+	clone := *c
+	clone.unauthorizedHint = hint
+	return &clone
+}
+
 func (c *Client) doGet(ctx context.Context, path string, params url.Values) ([]byte, error) {
 	u, err := url.JoinPath(c.baseURL, path)
 	if err != nil {
@@ -188,11 +198,15 @@ func (c *Client) do(req *http.Request, path string) ([]byte, error) {
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &APIError{
+		apiErr := &APIError{
 			StatusCode: resp.StatusCode,
 			Body:       string(body),
 			Path:       path,
 		}
+		if resp.StatusCode == http.StatusUnauthorized {
+			apiErr.Hint = c.unauthorizedHint
+		}
+		return nil, apiErr
 	}
 	if tooLarge {
 		return nil, fmt.Errorf("%w: over %d MiB", ErrResponseTooLarge, maxResponseBodySize>>20)

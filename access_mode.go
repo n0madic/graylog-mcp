@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,12 @@ import (
 // graylogTokenHeader carries the caller's own Graylog access token behind
 // Cloudflare Access, where Authorization holds the Access OAuth token.
 const graylogTokenHeader = "X-Graylog-Token"
+
+// graylogTokenRejectedHint is added to the error of a Graylog call that
+// answered 401 to the caller's X-Graylog-Token: the 401 itself, with an empty
+// body, does not say which credentials failed.
+const graylogTokenRejectedHint = "Graylog rejected the access token in the " + graylogTokenHeader +
+	" header: it may be expired or revoked; create a new token in Graylog and update the header"
 
 // maxAuditArgumentsSize bounds the tool arguments written per audit line: they
 // come from the caller, and a request body may hold up to maxRequestBodySize.
@@ -97,6 +104,12 @@ func accessMiddleware(verifier identityVerifier, graylogURL string, base, servic
 				// caller can set it when it bypasses the proxy.
 				fmt.Fprintf(os.Stderr, "access: rejected %s %s from %s (X-Forwarded-For %q): %q\n",
 					r.Method, r.URL.Path, r.RemoteAddr, r.Header.Get("X-Forwarded-For"), err.Error())
+				if errors.Is(err, access.ErrKeysUnavailable) {
+					// 503, not 401: the token was never checked, and an MCP client
+					// answers 401 by signing in again, which hides this failure.
+					writeJSONError(w, "cannot check Cloudflare Access tokens: the server cannot fetch the Access signing keys", http.StatusServiceUnavailable)
+					return
+				}
 				writeJSONError(w, "a valid Cloudflare Access token is required", http.StatusUnauthorized)
 				return
 			}
@@ -113,7 +126,8 @@ func accessMiddleware(verifier identityVerifier, graylogURL string, base, servic
 					writeJSONError(w, graylogTokenHeader+" header is empty", http.StatusBadRequest)
 					return
 				}
-				client, kind = base.CloneWithAuth(graylogURL, token, "token"), graylogAuthUserToken
+				client = base.CloneWithAuth(graylogURL, token, "token").WithUnauthorizedHint(graylogTokenRejectedHint)
+				kind = graylogAuthUserToken
 			}
 			if client == nil {
 				// 403, not 401: the Access sign-in succeeded, and an MCP client

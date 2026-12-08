@@ -167,6 +167,9 @@ type APIError struct {
 	StatusCode int
 	Body       string
 	Path       string
+	// Hint explains the error to the caller, e.g. which credentials Graylog
+	// rejected (see Client.WithUnauthorizedHint).
+	Hint string
 }
 
 func (e *APIError) Error() string {
@@ -174,7 +177,11 @@ func (e *APIError) Error() string {
 	if len(body) > 500 {
 		body = body[:500] + "...[truncated]"
 	}
-	return fmt.Sprintf("Graylog API error: status=%d path=%s body=%s", e.StatusCode, e.Path, body)
+	msg := fmt.Sprintf("Graylog API error: status=%d path=%s body=%s", e.StatusCode, e.Path, body)
+	if e.Hint != "" {
+		msg += " (" + e.Hint + ")"
+	}
+	return msg
 }
 
 // Views Search API request types (POST /api/views/search/sync)

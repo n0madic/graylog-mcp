@@ -44,7 +44,7 @@ Verify changes compile with `go build ./...`, pass `go vet ./...`, and `go test 
 ```
 main.go                      Entry point: newApp().Run; runServer (stdio or Streamable HTTP: authMiddleware, httpBaseClient, SSRF validation), newStaticClient
 access_mode.go               HTTP behind Cloudflare Access: accessMiddleware (Access JWT -> client from X-Graylog-Token, else optional service account; caller identity in context), auditToolCall hook
-access/access.go             Verifier for Access application tokens (Cf-Access-Jwt-Assertion): go-oidc RS256 against <team>/cdn-cgi/access/certs, iss, aud, exp, nbf; returns email or service-token:<client ID>
+access/access.go             Verifier for Access application tokens (Cf-Access-Jwt-Assertion): go-oidc RS256 against <team>/cdn-cgi/access/certs, iss, aud, exp, nbf; returns email or service-token:<client ID>; ErrKeysUnavailable when the keys cannot be fetched (keySet wrapper)
 cli.go                       Command line (urfave/cli v3): root command runs the server, one subcommand per tool (toolCommand, flags from the tool's InputSchema)
 config/config.go             Global flags with env var sources (Flags), Load(cmd, oneShot) validation
 graylog/
@@ -107,7 +107,7 @@ Each tool handler:
 ## Key conventions
 
 ### Error handling
-- API errors (`*graylog.APIError`) are type-asserted and returned as `toolError()` with status/path/body
+- API errors (`*graylog.APIError`) are type-asserted and returned as `toolError()` with status/path/body, plus `Hint` on a 401 from a client made with `WithUnauthorizedHint` (Access mode: the caller's `X-Graylog-Token` client)
 - Network/parse errors are returned as `toolError("descriptive message: " + err.Error())`
 - Tool handlers always return `(*mcp.CallToolResult, nil)` — never `(nil, error)`
 - Config validation is fail-fast: `config.Load` errors (and unparsable env values, reported by urfave/cli) are returned from the command, `main` prints them and exits 1
@@ -250,7 +250,7 @@ If a token is provided, it takes precedence. At least one method must be configu
 
 In http mode without Cloudflare Access, server-side credentials are ignored (a warning is printed at startup); each request sends `Authorization: Bearer <token>` or `Authorization: Basic base64(user:pass)`.
 
-Behind Cloudflare Access (`GRAYLOG_MCP_ACCESS_*`, `newAccessHandler`): `GRAYLOG_URL` is required and validated once at startup, every request needs a valid `Cf-Access-Jwt-Assertion` (401 otherwise), `Authorization` is ignored. Graylog is called with the caller's `X-Graylog-Token` or, without the header, with server-side credentials as an optional service account. Missing token without a service account → 403 (an MCP client answers 401 by signing in again), blank `X-Graylog-Token` → 400 (never the service account). `auditToolCall` writes one stderr line per tool call: identity, `graylog=user-token|service-account`, tool, arguments cut at `maxAuditArgumentsSize`.
+Behind Cloudflare Access (`GRAYLOG_MCP_ACCESS_*`, `newAccessHandler`): `GRAYLOG_URL` is required and validated once at startup, every request needs a valid `Cf-Access-Jwt-Assertion` (401 otherwise; 503 when the signing keys cannot be fetched, `access.ErrKeysUnavailable`, since an MCP client answers 401 by signing in again), `Authorization` is ignored. Graylog is called with the caller's `X-Graylog-Token` or, without the header, with server-side credentials as an optional service account. Missing token without a service account → 403 (an MCP client answers 401 by signing in again), blank `X-Graylog-Token` → 400 (never the service account). The caller's client gets `graylogTokenRejectedHint`, so Graylog's bare 401 to an expired/revoked token says which credentials failed. `auditToolCall` writes one stderr line per tool call: identity, `graylog=user-token|service-account`, tool, arguments cut at `maxAuditArgumentsSize`.
 
 ### HTTP mode target URL & SSRF
 

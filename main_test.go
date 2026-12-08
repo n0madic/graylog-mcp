@@ -15,6 +15,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/n0madic/graylog-mcp/access"
 	"github.com/n0madic/graylog-mcp/config"
 	"github.com/n0madic/graylog-mcp/graylog"
 	"github.com/n0madic/graylog-mcp/tools"
@@ -335,12 +336,19 @@ func TestHTTPBaseClientPrivateAddressHandling(t *testing.T) {
 	})
 }
 
+// keysDownToken makes fakeVerifier fail as if the Access signing keys could not
+// be fetched.
+const keysDownToken = "keys-down"
+
 // fakeVerifier accepts one token and reports a fixed identity for it.
 type fakeVerifier struct {
 	token, identity string
 }
 
 func (f *fakeVerifier) Verify(_ context.Context, raw string) (string, error) {
+	if raw == keysDownToken {
+		return "", access.ErrKeysUnavailable
+	}
 	if raw == "" || raw != f.token {
 		return "", errors.New("invalid token")
 	}
@@ -445,6 +453,53 @@ func TestAccessMiddlewareUsesCallerGraylogToken(t *testing.T) {
 	}
 }
 
+// Regression: Graylog's 401 to an expired X-Graylog-Token surfaced as a bare
+// "status=401 path=... body=" tool error that did not say which credentials
+// Graylog had rejected. The service account's 401 is not the caller's to fix,
+// so it gets no such hint.
+func TestAccessMiddlewareHintsRejectedGraylogToken(t *testing.T) {
+	graylogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer graylogSrv.Close()
+
+	tests := map[string]struct {
+		graylogToken string
+		wantHint     bool
+	}{
+		"caller token":    {graylogToken: "expired-token", wantHint: true},
+		"service account": {wantHint: false},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			var callErr error
+			next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, callErr = clientFromContext(r.Context()).GetStreams(r.Context())
+				w.WriteHeader(http.StatusNoContent)
+			})
+			v := &fakeVerifier{token: "good", identity: "user@example.com"}
+			base := graylog.NewClient("", "", "", false, time.Second)
+			service := graylog.NewClient(graylogSrv.URL, "service-token", "token", false, time.Second)
+			handler := accessMiddleware(v, graylogSrv.URL, base, service)(next)
+
+			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			req.Header.Set("Cf-Access-Jwt-Assertion", "good")
+			if tt.graylogToken != "" {
+				req.Header.Set("X-Graylog-Token", tt.graylogToken)
+			}
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+
+			var apiErr *graylog.APIError
+			if !errors.As(callErr, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("expected *graylog.APIError with status 401, got %v", callErr)
+			}
+			if got := strings.Contains(callErr.Error(), "X-Graylog-Token"); got != tt.wantHint {
+				t.Errorf("error %q: mentions X-Graylog-Token = %v, want %v", callErr, got, tt.wantHint)
+			}
+		})
+	}
+}
+
 func TestAccessMiddlewareRejects(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -457,6 +512,9 @@ func TestAccessMiddlewareRejects(t *testing.T) {
 		{"graylog bearer only", newServiceClient(), map[string]string{"Authorization": "Bearer graylog-token"}, http.StatusUnauthorized},
 		{"graylog token header only", nil, map[string]string{"X-Graylog-Token": "graylog-token"}, http.StatusUnauthorized},
 		{"invalid access token", newServiceClient(), map[string]string{"Cf-Access-Jwt-Assertion": "forged"}, http.StatusUnauthorized},
+		// Regression: the token was never checked, so 503, not 401: MCP clients
+		// answer 401 by signing in again, which hid the outage behind a sign-in loop.
+		{"signing keys unavailable", newServiceClient(), map[string]string{"Cf-Access-Jwt-Assertion": keysDownToken}, http.StatusServiceUnavailable},
 		{"graylog url override", newServiceClient(), map[string]string{"Cf-Access-Jwt-Assertion": "good", "X-Graylog-URL": "https://other.example.com"}, http.StatusBadRequest},
 		// Access is checked first: an unauthenticated caller learns nothing about the configuration.
 		{"graylog url override without access token", newServiceClient(), map[string]string{"X-Graylog-URL": "https://other.example.com"}, http.StatusUnauthorized},
