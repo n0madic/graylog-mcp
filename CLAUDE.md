@@ -85,7 +85,9 @@ main.go
                           (behind Cloudflare Access, GRAYLOG_MCP_ACCESS_*: accessMiddleware verifies the Access JWT
                           instead and injects a client for the caller's X-Graylog-Token, or the service-account client
                           when the header is absent and server credentials are set; auditToolCall logs each call)
-  NewStreamableHTTPServer stateless, endpoint /mcp, no TLS (expects a TLS-terminating proxy)
+  newMCPHTTPServer()      NewStreamableHTTPServer: stateless, endpoint /mcp, body bound maxRequestBodySize,
+                          no TLS (expects a TLS-terminating proxy); serves the legacy handshake-free protocol
+                          and 2026-07-28 from the same endpoint
 ```
 
 CLI mode (a tool name as subcommand):
@@ -197,13 +199,15 @@ Each tool handler:
 
 ## MCP SDK
 
-Uses `github.com/mark3labs/mcp-go` v0.44.0:
+Uses `github.com/mark3labs/mcp-go` v1.8.0:
 - `server.NewMCPServer(name, version, opts...)` — creates server
 - `s.AddTool(tool, handler)` / `s.AddTools(server.ServerTool{Tool, Handler}...)` — registers tools
 - `mcp.NewTool(name, opts...)` — defines tool schema with `mcp.WithString/WithNumber/WithBoolean`
 - `mcp.Required()`, `mcp.Description()` — parameter options
 - `server.ServeStdio(s)` — stdio transport
 - Handler signature: `func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error)`
+- `server.WithToolCapabilities(false)`: the tool list never changes; with `listChanged` clients on protocol 2026-07-28 would hold a `subscriptions/listen` stream open until the write timeout cuts it
+- The Streamable HTTP server rejects, with 403, a request that arrives on a loopback connection with a non-loopback `Host` (DNS-rebinding protection, on by default in v1). Behind ingress-nginx the connection comes from the pod network, so it does not apply; a sidecar proxy forwarding over 127.0.0.1 with the public `Host` would trip it
 
 ## Adding a new tool
 
@@ -261,7 +265,7 @@ Two mutually exclusive modes, decided by whether `GRAYLOG_URL` is set:
 
 `isPrivateOrSpecialIP` combines the `net.IP` predicates with `blockedNets` (0.0.0.0/8, CGNAT, 192.0.0.0/24, 198.18.0.0/15, 240.0.0.0/4, local-use NAT64 64:ff9b:1::/48). Well-known NAT64 addresses (64:ff9b::/96) are judged by their embedded IPv4 address.
 
-Other HTTP server limits: `authMiddleware` caps request bodies at `maxRequestBodySize` (1 MiB) because mcp-go reads the whole body and any bearer token passes the middleware; `WriteTimeout` is `httpWriteTimeout(cfg.Timeout)` (`tools.MaxGraylogCallsPerTool` sequential Graylog calls + margin) so the slowest tool call can finish. It is always positive — it also stops clients that never read responses from holding connections — so `config.Load` rejects a non-positive `GRAYLOG_TIMEOUT` in http transport.
+Other HTTP server limits: request bodies are capped at `maxRequestBodySize` (1 MiB) because any bearer token passes the middleware. mcp-go enforces it via `WithMaxRequestBodyBytes` and answers 413 to a body whose `Content-Length` is larger; `authMiddleware` and `accessMiddleware` also wrap the body in `http.MaxBytesReader` for bodies sent without a length (mcp-go then answers 400 parse error); `WriteTimeout` is `httpWriteTimeout(cfg.Timeout)` (`tools.MaxGraylogCallsPerTool` sequential Graylog calls + margin) so the slowest tool call can finish. It is always positive — it also stops clients that never read responses from holding connections — so `config.Load` rejects a non-positive `GRAYLOG_TIMEOUT` in http transport.
 
 Don't reintroduce "header overrides server URL" — mixing a trusted URL with untrusted overrides on one transport is what broke internal Graylog access (SSRF dialer blocked the trusted private URL).
 

@@ -643,7 +643,7 @@ func TestAccessModeAuditsCallerThroughMCPServer(t *testing.T) {
 	s.AddTool(mcp.NewTool("echo"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return mcp.NewToolResultText("identity " + identityFromContext(ctx)), nil
 	})
-	httpSrv := server.NewStreamableHTTPServer(s, server.WithEndpointPath("/mcp"), server.WithStateLess(true))
+	httpSrv := newMCPHTTPServer(s)
 	v := &fakeVerifier{token: "good", identity: "user@example.com"}
 	ts := httptest.NewServer(accessMiddleware(v, testGraylogURL, graylog.NewClient("", "", "", false, time.Second), newServiceClient())(httpSrv))
 	defer ts.Close()
@@ -671,5 +671,113 @@ func TestAccessModeAuditsCallerThroughMCPServer(t *testing.T) {
 	want := `tool call: identity="user@example.com" graylog="service-account" tool="echo" arguments={"query":"level:ERROR"}` + "\n"
 	if audit.String() != want {
 		t.Errorf("audit log = %q, want %q", audit.String(), want)
+	}
+}
+
+// postMCP sends one JSON-RPC message to the /mcp endpoint of ts with the
+// headers a Streamable HTTP client sends, plus extra.
+func postMCP(t *testing.T, ts *httptest.Server, body string, extra map[string]string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	for k, v := range extra {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(respBody)
+}
+
+// Both MCP protocol eras must reach the tool handler through each http
+// middleware: the legacy one without a handshake (stateless) and 2026-07-28,
+// which mcp-go v1 serves from the same endpoint.
+func TestHTTPModesServeBothProtocolEras(t *testing.T) {
+	s := server.NewMCPServer("graylog-mcp", "test", server.WithToolCapabilities(false))
+	s.AddTool(mcp.NewTool("echo"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if clientFromContext(ctx) == nil {
+			return mcp.NewToolResultText("no graylog client"), nil
+		}
+		return mcp.NewToolResultText("graylog client present"), nil
+	})
+	httpSrv := newMCPHTTPServer(s)
+
+	plainCfg := &config.Config{GraylogURL: testGraylogURL}
+	middlewares := map[string]struct {
+		handler http.Handler
+		auth    map[string]string
+	}{
+		"plain": {
+			handler: authMiddleware(plainCfg, httpBaseClient(plainCfg))(httpSrv),
+			auth:    map[string]string{"Authorization": "Bearer graylog-token"},
+		},
+		"access": {
+			handler: accessMiddleware(&fakeVerifier{token: "good", identity: "user@example.com"}, testGraylogURL,
+				graylog.NewClient("", "", "", false, time.Second), newServiceClient())(httpSrv),
+			auth: map[string]string{"Cf-Access-Jwt-Assertion": "good"},
+		},
+	}
+	eras := map[string]struct {
+		body    string
+		headers map[string]string
+	}{
+		"legacy": {
+			body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}`,
+		},
+		"2026-07-28": {
+			body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{},` +
+				`"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",` +
+				`"io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"},` +
+				`"io.modelcontextprotocol/clientCapabilities":{}}}}`,
+			headers: map[string]string{
+				"Mcp-Protocol-Version": "2026-07-28",
+				"Mcp-Method":           "tools/call",
+				"Mcp-Name":             "echo",
+			},
+		},
+	}
+	for mwName, mw := range middlewares {
+		ts := httptest.NewServer(mw.handler)
+		for eraName, era := range eras {
+			t.Run(mwName+"/"+eraName, func(t *testing.T) {
+				headers := map[string]string{}
+				for k, v := range mw.auth {
+					headers[k] = v
+				}
+				for k, v := range era.headers {
+					headers[k] = v
+				}
+				status, body := postMCP(t, ts, era.body, headers)
+				if status != http.StatusOK {
+					t.Fatalf("status %d: %s", status, body)
+				}
+				if !strings.Contains(body, "graylog client present") {
+					t.Errorf("the tool handler did not get a Graylog client: %s", body)
+				}
+			})
+		}
+		ts.Close()
+	}
+}
+
+// An oversized body that declares its length is refused with 413 by mcp-go
+// before it is read, instead of the 400 parse error the middleware's own
+// limit produces.
+func TestMCPHTTPServerRefusesOversizedBody(t *testing.T) {
+	cfg := &config.Config{GraylogURL: testGraylogURL}
+	s := server.NewMCPServer("graylog-mcp", "test")
+	ts := httptest.NewServer(authMiddleware(cfg, httpBaseClient(cfg))(newMCPHTTPServer(s)))
+	defer ts.Close()
+
+	status, body := postMCP(t, ts, strings.Repeat("x", maxRequestBodySize+1), map[string]string{"Authorization": "Bearer graylog-token"})
+	if status != http.StatusRequestEntityTooLarge {
+		t.Errorf("status %d, want 413: %s", status, body)
 	}
 }

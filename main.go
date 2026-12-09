@@ -19,8 +19,11 @@ import (
 	"github.com/n0madic/graylog-mcp/tools"
 )
 
-// maxRequestBodySize bounds MCP request bodies: mcp-go reads the whole body into
-// memory, and authMiddleware accepts any bearer token without verifying it.
+// maxRequestBodySize bounds MCP request bodies: the middlewares accept any
+// bearer token without verifying it, so the bound applies before Graylog sees
+// the caller. mcp-go enforces the same bound and answers 413 to a body that
+// declares a larger Content-Length; the middlewares also cap bodies sent
+// without one.
 const maxRequestBodySize = 1 << 20
 
 var (
@@ -74,7 +77,9 @@ func main() {
 
 // runServer serves MCP over the configured transport until it fails.
 func runServer(cfg *config.Config) error {
-	opts := []server.ServerOption{server.WithToolCapabilities(true)}
+	// The tool list never changes: with listChanged clients on protocol
+	// 2026-07-28 would hold a subscriptions/listen stream open for nothing.
+	opts := []server.ServerOption{server.WithToolCapabilities(false)}
 	accessMode := cfg.Transport == "http" && cfg.AccessAuth()
 	if accessMode {
 		// Record who called which tool with which Graylog credentials: with the
@@ -94,10 +99,7 @@ func runServer(cfg *config.Config) error {
 		// sees tool results.
 		tools.RegisterAll(s, clientFromContext)
 
-		httpSrv := server.NewStreamableHTTPServer(s,
-			server.WithEndpointPath("/mcp"),
-			server.WithStateLess(true),
-		)
+		httpSrv := newMCPHTTPServer(s)
 
 		var handler http.Handler
 		if accessMode {
@@ -145,6 +147,16 @@ func runServer(cfg *config.Config) error {
 		return fmt.Errorf("stdio server error: %w", err)
 	}
 	return nil
+}
+
+// newMCPHTTPServer serves s over Streamable HTTP without sessions, so any
+// replica can answer any request.
+func newMCPHTTPServer(s *server.MCPServer) *server.StreamableHTTPServer {
+	return server.NewStreamableHTTPServer(s,
+		server.WithEndpointPath("/mcp"),
+		server.WithStateLess(true),
+		server.WithMaxRequestBodyBytes(maxRequestBodySize),
+	)
 }
 
 // newStaticClient builds the Graylog client from startup credentials, used by
