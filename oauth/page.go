@@ -16,6 +16,10 @@ type pageData struct {
 	Error        string
 	Fatal        bool // no form: the sign-in cannot go on
 	Action       string
+	// Heading and ReturnURL make the page that sends the browser back to the
+	// client after the form (see sendBack).
+	Heading   string
+	ReturnURL string
 }
 
 var page = template.Must(template.New("page").Parse(`<!DOCTYPE html>
@@ -44,6 +48,9 @@ button.primary{background:#1f883d;border-color:#1f883d;color:#fff}
 {{if .Fatal}}
 <h1>Cannot sign in</h1>
 <p class="error">{{.Error}}</p>
+{{else if .ReturnURL}}
+<h1>{{.Heading}}</h1>
+<p>Returning to <strong>{{.RedirectHost}}</strong>. If nothing happens, <a href="{{.ReturnURL}}">continue to {{.ClientName}}</a>.</p>
 {{else}}
 <h1>Connect {{.ClientName}} to Graylog</h1>
 <p><strong>{{.ClientName}}</strong> asks to search Graylog with your permissions. After you connect, you return to <strong>{{.RedirectHost}}</strong>.</p>
@@ -74,14 +81,20 @@ func (s *Server) renderSignIn(w http.ResponseWriter, r *http.Request, status int
 		Error:      errMsg,
 		Action:     AuthorizePath,
 	}
-	formAction := "'self'"
 	if u, err := url.Parse(req.RedirectURI); err == nil {
 		data.RedirectHost = u.Host
-		// Chrome applies form-action to the redirect that answers the form, so
-		// the client's origin must be allowed too.
-		formAction += " " + u.Scheme + "://" + u.Host
 	}
-	renderPage(w, status, data, formAction)
+	renderPage(w, status, data, "'self'")
+}
+
+// renderReturn shows the page that sends the browser to target, req's
+// redirect URI with the answer for the client.
+func (s *Server) renderReturn(w http.ResponseWriter, req authRequest, target, heading string) {
+	data := pageData{ClientName: req.ClientName, Heading: heading, ReturnURL: target}
+	if u, err := url.Parse(target); err == nil {
+		data.RedirectHost = u.Host
+	}
+	renderPage(w, http.StatusOK, data, "'none'")
 }
 
 // renderError shows a page that ends the sign-in with msg.

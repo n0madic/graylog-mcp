@@ -48,6 +48,11 @@ const (
 	// clientNameContextKey stores, with OAuth, the name the client registered
 	// with. Whoever registered chose it, so it is no identity.
 	clientNameContextKey contextKey = "oauth-client-name"
+	// accessCallerContextKey stores, with OAuth behind Cloudflare Access, the
+	// Access identity of the request itself, usually a service token:
+	// identityContextKey then holds who signed in, which an access token
+	// copied to someone else keeps.
+	accessCallerContextKey contextKey = "access-caller"
 )
 
 // identityFromContext returns the caller identity stored by requireAccess or
@@ -68,6 +73,25 @@ func graylogAuthFromContext(ctx context.Context) string {
 // who it was issued to. *access.Verifier implements it.
 type identityVerifier interface {
 	Verify(ctx context.Context, rawToken string) (string, error)
+}
+
+// errBlankGraylogToken refuses a blank X-Graylog-Token rather than serving the
+// request with empty or other credentials.
+var errBlankGraylogToken = errors.New(graylogTokenHeader + " header is empty")
+
+// graylogTokenClient returns a client that calls graylogURL with the caller's
+// own Graylog token from X-Graylog-Token, nil without that header, or
+// errBlankGraylogToken when it is blank.
+func graylogTokenClient(r *http.Request, graylogURL string, base *graylog.Client) (*graylog.Client, error) {
+	values := r.Header.Values(graylogTokenHeader)
+	if len(values) == 0 {
+		return nil, nil
+	}
+	token := strings.TrimSpace(values[0])
+	if token == "" {
+		return nil, errBlankGraylogToken
+	}
+	return base.CloneWithAuth(graylogURL, token, "token").WithUnauthorizedHint(graylogTokenRejectedHint), nil
 }
 
 // newAccessHandler wraps next for Cloudflare Access mode (cfg.AccessAuth()):
@@ -101,20 +125,18 @@ func newAccessHandler(cfg *config.Config, next http.Handler) (http.Handler, erro
 func accessMiddleware(verifier identityVerifier, graylogURL string, base, service *graylog.Client) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return requireAccess(verifier)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("X-Graylog-URL") != "" {
-				writeJSONError(w, "X-Graylog-URL is not allowed: server has a fixed Graylog URL", http.StatusBadRequest)
+			if rejectGraylogURLHeader(w, r) {
 				return
 			}
 
 			client, kind := service, graylogAuthService
-			if values := r.Header.Values(graylogTokenHeader); len(values) > 0 {
-				token := strings.TrimSpace(values[0])
-				if token == "" {
-					writeJSONError(w, graylogTokenHeader+" header is empty", http.StatusBadRequest)
-					return
-				}
-				client = base.CloneWithAuth(graylogURL, token, "token").WithUnauthorizedHint(graylogTokenRejectedHint)
-				kind = graylogAuthUserToken
+			userClient, err := graylogTokenClient(r, graylogURL, base)
+			if err != nil {
+				writeJSONError(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if userClient != nil {
+				client, kind = userClient, graylogAuthUserToken
 			}
 			if client == nil {
 				// 403, not 401: the Access sign-in succeeded, and an MCP client
@@ -166,8 +188,9 @@ func requireAccess(verifier identityVerifier) func(http.Handler) http.Handler {
 }
 
 // auditToolCall returns a hook that writes one line per tool call: who called,
-// with OAuth the client's registered name, which Graylog credentials served
-// the call, which tool, and its arguments as JSON, cut at
+// with OAuth the client's registered name and, behind Cloudflare Access, the
+// Access identity of the request, which Graylog credentials served the call,
+// which tool, and its arguments as JSON, cut at
 // maxAuditArgumentsSize. Values are quoted or JSON-encoded, so caller input
 // cannot forge log lines.
 func auditToolCall(w io.Writer) server.OnBeforeCallToolFunc {
@@ -183,11 +206,14 @@ func auditToolCall(w io.Writer) server.OnBeforeCallToolFunc {
 			}
 			args = fmt.Appendf(args[:cut:cut], "...(truncated, %d bytes)", size)
 		}
-		var client string
+		var oauthFields string
 		if name, _ := ctx.Value(clientNameContextKey).(string); name != "" {
-			client = fmt.Sprintf(" client=%q", name)
+			oauthFields = fmt.Sprintf(" client=%q", name)
+		}
+		if caller, _ := ctx.Value(accessCallerContextKey).(string); caller != "" {
+			oauthFields += fmt.Sprintf(" access=%q", caller)
 		}
 		fmt.Fprintf(w, "tool call: identity=%q%s graylog=%q tool=%q arguments=%s\n",
-			identityFromContext(ctx), client, graylogAuthFromContext(ctx), req.Params.Name, args)
+			identityFromContext(ctx), oauthFields, graylogAuthFromContext(ctx), req.Params.Name, args)
 	}
 }

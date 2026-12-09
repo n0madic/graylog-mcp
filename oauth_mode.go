@@ -155,8 +155,7 @@ func oauthMiddleware(srv *oauth.Server, resourceMetadataURL, graylogURL string, 
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
 
-			if r.Header.Get("X-Graylog-URL") != "" {
-				writeJSONError(w, "X-Graylog-URL is not allowed: server has a fixed Graylog URL", http.StatusBadRequest)
+			if rejectGraylogURLHeader(w, r) {
 				return
 			}
 
@@ -172,23 +171,27 @@ func oauthMiddleware(srv *oauth.Server, resourceMetadataURL, graylogURL string, 
 					return
 				}
 				client = base.CloneWithAuth(graylogURL, grant.GraylogToken, "token").WithUnauthorizedHint(oauthTokenRejectedHint)
+				// Behind Access, requireAccess put who sent this request in
+				// the context; it stays in the audit log next to who signed in.
+				if caller := identityFromContext(ctx); caller != "" {
+					ctx = context.WithValue(ctx, accessCallerContextKey, caller)
+				}
 				ctx = context.WithValue(ctx, identityContextKey, oauthIdentity(grant))
 				ctx = context.WithValue(ctx, clientNameContextKey, grant.ClientName)
 				ctx = context.WithValue(ctx, graylogAuthContextKey, graylogAuthOAuth)
 
-			case len(r.Header.Values(graylogTokenHeader)) > 0:
-				token := strings.TrimSpace(r.Header.Get(graylogTokenHeader))
-				if token == "" {
-					writeJSONError(w, graylogTokenHeader+" header is empty", http.StatusBadRequest)
+			default:
+				var err error
+				if client, err = graylogTokenClient(r, graylogURL, base); err != nil {
+					writeJSONError(w, err.Error(), http.StatusBadRequest)
 					return
 				}
-				client = base.CloneWithAuth(graylogURL, token, "token").WithUnauthorizedHint(graylogTokenRejectedHint)
+				if client == nil {
+					w.Header().Set("WWW-Authenticate", challenge)
+					writeJSONError(w, "sign in with OAuth, or send your Graylog access token in "+graylogTokenHeader, http.StatusUnauthorized)
+					return
+				}
 				ctx = context.WithValue(ctx, graylogAuthContextKey, graylogAuthUserToken)
-
-			default:
-				w.Header().Set("WWW-Authenticate", challenge)
-				writeJSONError(w, "sign in with OAuth, or send your Graylog access token in "+graylogTokenHeader, http.StatusUnauthorized)
-				return
 			}
 
 			next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, clientContextKey, client)))

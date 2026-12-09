@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -259,8 +260,10 @@ func oauthSignIn(t *testing.T, ts *httptest.Server, pageHeaders map[string]strin
 		req.Header.Set(k, v)
 	}
 	resp, body = send(req)
-	loc, _ := url.Parse(resp.Header.Get("Location"))
-	if resp.StatusCode != http.StatusSeeOther || loc == nil || loc.Query().Get("code") == "" {
+	// The answer is a page that sends the browser back with the Refresh header.
+	target, _ := strings.CutPrefix(resp.Header.Get("Refresh"), "0; url=")
+	loc, _ := url.Parse(target)
+	if resp.StatusCode != http.StatusOK || loc == nil || loc.Query().Get("code") == "" {
 		t.Fatalf("sign-in: %d %s", resp.StatusCode, body)
 	}
 
@@ -309,7 +312,7 @@ func newWhoamiMCP(audit io.Writer) http.Handler {
 		}
 		return mcp.NewToolResultText("graylog user " + user), nil
 	})
-	return newMCPHTTPServer(s)
+	return newMCPHTTPServer(s, nil)
 }
 
 const whoamiCall = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami","arguments":{}}}`
@@ -367,7 +370,9 @@ func TestOAuthModeWithAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := &fakeVerifier{token: "good", identity: "user@example.com"}
+	// The browser signs in to Access as the user; Claude's servers call /mcp
+	// with a service token.
+	v := tokenVerifier{"browser": "user@example.com", "service": "service-token:claude"}
 	ts := httptest.NewServer(oauthMux(cfg, srv, httpBaseClient(cfg), v, newWhoamiMCP(audit)))
 	defer ts.Close()
 
@@ -376,19 +381,31 @@ func TestOAuthModeWithAccess(t *testing.T) {
 			t.Errorf("%s sign-in page without an Access token: %d, want 401", method, rec.Code)
 		}
 	}
-	accessJWT := map[string]string{"Cf-Access-Jwt-Assertion": "good"}
-	accessToken := oauthSignIn(t, ts, accessJWT)
+	accessToken := oauthSignIn(t, ts, map[string]string{"Cf-Access-Jwt-Assertion": "browser"})
 
 	if status, body := postMCP(t, ts, whoamiCall, map[string]string{"Authorization": "Bearer " + accessToken}); status != http.StatusUnauthorized {
 		t.Errorf("tool call without an Access token: %d %s, want 401", status, body)
 	}
-	status, body := postMCP(t, ts, whoamiCall, map[string]string{"Authorization": "Bearer " + accessToken, "Cf-Access-Jwt-Assertion": "good"})
+	status, body := postMCP(t, ts, whoamiCall, map[string]string{"Authorization": "Bearer " + accessToken, "Cf-Access-Jwt-Assertion": "service"})
 	if status != http.StatusOK || !strings.Contains(body, "graylog user jdoe") {
 		t.Fatalf("tool call: %d %s", status, body)
 	}
-	if want := `identity="user@example.com as jdoe" client="Claude" graylog="oauth"`; !strings.Contains(audit.String(), want) {
+	// Who signed in, and who sent this request: an access token copied to
+	// someone else keeps the first, the second tells them apart.
+	if want := `identity="user@example.com as jdoe" client="Claude" access="service-token:claude" graylog="oauth"`; !strings.Contains(audit.String(), want) {
 		t.Errorf("audit log = %q, want %q", audit.String(), want)
 	}
+}
+
+// tokenVerifier knows several Cloudflare Access tokens, each issued to the
+// identity it maps to.
+type tokenVerifier map[string]string
+
+func (v tokenVerifier) Verify(_ context.Context, raw string) (string, error) {
+	if identity, ok := v[raw]; ok && raw != "" {
+		return identity, nil
+	}
+	return "", errors.New("invalid token")
 }
 
 func TestOAuthIdentity(t *testing.T) {

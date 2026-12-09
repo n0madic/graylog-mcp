@@ -144,12 +144,38 @@ func New(cfg Config) (*Server, error) {
 	sealer.now = func() time.Time { return s.now() }
 
 	s.mux = http.NewServeMux()
-	s.mux.HandleFunc("GET "+MetadataPath, s.serveMetadata)
-	s.mux.HandleFunc("POST "+RegisterPath, s.serveRegister)
+	s.mux.HandleFunc("GET "+MetadataPath, allowCORS(s.serveMetadata))
+	s.mux.HandleFunc("OPTIONS "+MetadataPath, preflight("GET"))
+	s.mux.HandleFunc("POST "+RegisterPath, allowCORS(s.serveRegister))
+	s.mux.HandleFunc("OPTIONS "+RegisterPath, preflight("POST"))
 	s.mux.HandleFunc("GET "+AuthorizePath, s.serveAuthorize)
 	s.mux.HandleFunc("POST "+AuthorizePath, s.serveSignIn)
-	s.mux.HandleFunc("POST "+TokenPath, s.serveToken)
+	s.mux.HandleFunc("POST "+TokenPath, allowCORS(s.serveToken))
+	s.mux.HandleFunc("OPTIONS "+TokenPath, preflight("POST"))
 	return s, nil
+}
+
+// allowCORS lets browser-based clients, such as MCP Inspector, read the
+// answers of the endpoints a client calls itself from any origin: they take no
+// cookies, and every client is public.
+func allowCORS(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		next(w, r)
+	}
+}
+
+// preflight answers a CORS preflight request for an endpoint that allowCORS
+// serves with method.
+func preflight(method string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		h := w.Header()
+		h.Set("Access-Control-Allow-Origin", "*")
+		h.Set("Access-Control-Allow-Methods", method+", OPTIONS")
+		h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version")
+		h.Set("Access-Control-Max-Age", "86400")
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 // ServeHTTP serves the endpoints at MetadataPath, RegisterPath, AuthorizePath
@@ -188,18 +214,53 @@ func clientHash(clientID string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
+// What the server supports, in its metadata and in every registration.
+var (
+	responseTypes = []string{"code"}
+	grantTypes    = []string{"authorization_code", "refresh_token"}
+)
+
+// tokenEndpointAuthMethod is how every client authenticates at the token
+// endpoint: it does not, it is public.
+const tokenEndpointAuthMethod = "none"
+
+// serverMetadata is the authorization server metadata (RFC 8414). It leaves
+// out client ID metadata documents: a client that sent one would make the
+// server fetch a URL of its choosing, so clients register instead.
+type serverMetadata struct {
+	Issuer                            string   `json:"issuer"`
+	AuthorizationEndpoint             string   `json:"authorization_endpoint"`
+	TokenEndpoint                     string   `json:"token_endpoint"`
+	RegistrationEndpoint              string   `json:"registration_endpoint"`
+	ResponseTypesSupported            []string `json:"response_types_supported"`
+	GrantTypesSupported               []string `json:"grant_types_supported"`
+	CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported"`
+	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported"`
+	AuthorizationResponseISSSupported bool     `json:"authorization_response_iss_parameter_supported"`
+}
+
+// registration is the answer to a client registration (RFC 7591 section 3.2.1).
+type registration struct {
+	ClientID                string   `json:"client_id"`
+	ClientIDIssuedAt        int64    `json:"client_id_issued_at"`
+	ClientName              string   `json:"client_name"`
+	RedirectURIs            []string `json:"redirect_uris"`
+	GrantTypes              []string `json:"grant_types"`
+	ResponseTypes           []string `json:"response_types"`
+	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+}
+
 func (s *Server) serveMetadata(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"issuer":                                         s.issuer,
-		"authorization_endpoint":                         s.issuer + AuthorizePath,
-		"token_endpoint":                                 s.issuer + TokenPath,
-		"registration_endpoint":                          s.issuer + RegisterPath,
-		"response_types_supported":                       []string{"code"},
-		"grant_types_supported":                          []string{"authorization_code", "refresh_token"},
-		"code_challenge_methods_supported":               []string{"S256"},
-		"token_endpoint_auth_methods_supported":          []string{"none"},
-		"authorization_response_iss_parameter_supported": true,
+	writeJSON(w, http.StatusOK, serverMetadata{
+		Issuer:                            s.issuer,
+		AuthorizationEndpoint:             s.issuer + AuthorizePath,
+		TokenEndpoint:                     s.issuer + TokenPath,
+		RegistrationEndpoint:              s.issuer + RegisterPath,
+		ResponseTypesSupported:            responseTypes,
+		GrantTypesSupported:               grantTypes,
+		CodeChallengeMethodsSupported:     []string{"S256"},
+		TokenEndpointAuthMethodsSupported: []string{tokenEndpointAuthMethod},
+		AuthorizationResponseISSSupported: true,
 	})
 }
 
@@ -236,14 +297,14 @@ func (s *Server) serveRegister(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusInternalServerError, "server_error", "")
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"client_id":                  clientID,
-		"client_id_issued_at":        s.now().Unix(),
-		"client_name":                c.Name,
-		"redirect_uris":              c.RedirectURIs,
-		"grant_types":                []string{"authorization_code", "refresh_token"},
-		"response_types":             []string{"code"},
-		"token_endpoint_auth_method": "none",
+	writeJSON(w, http.StatusCreated, registration{
+		ClientID:                clientID,
+		ClientIDIssuedAt:        s.now().Unix(),
+		ClientName:              c.Name,
+		RedirectURIs:            c.RedirectURIs,
+		GrantTypes:              grantTypes,
+		ResponseTypes:           responseTypes,
+		TokenEndpointAuthMethod: tokenEndpointAuthMethod,
 	})
 }
 
@@ -264,6 +325,12 @@ func (s *Server) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	if !matchRedirectURI(redirectURI, c.RedirectURIs) {
 		s.renderError(w, http.StatusBadRequest, "The redirect URI is not registered for this client.")
+		return
+	}
+	// A client ID never expires, so the host its redirect URI names may have
+	// been removed from RedirectHosts since it registered.
+	if !s.allowedRedirect(redirectURI) {
+		s.renderError(w, http.StatusBadRequest, redirectNoLongerAllowed)
 		return
 	}
 
@@ -298,6 +365,16 @@ func (s *Server) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// redirectNoLongerAllowed ends a sign-in whose redirect URI the server's
+// current RedirectHosts no longer allow.
+const redirectNoLongerAllowed = "The server no longer allows this client's redirect URI. Ask the server's administrator."
+
+// allowedRedirect reports whether the server may send a browser to uri under
+// its current settings.
+func (s *Server) allowedRedirect(uri string) bool {
+	return validRedirectURI(uri, s.cfg.RedirectHosts)
+}
+
 // validResource reports whether a requested resource (RFC 8707) is this
 // server: the MCP endpoint or the origin.
 func (s *Server) validResource(resource string) bool {
@@ -306,7 +383,7 @@ func (s *Server) validResource(resource string) bool {
 }
 
 // serveSignIn checks the Graylog token posted by the sign-in form and sends
-// the browser back to the client with an authorization code.
+// the browser back to the client with an authorization code (see sendBack).
 func (s *Server) serveSignIn(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
 	if err := r.ParseForm(); err != nil {
@@ -319,8 +396,12 @@ func (s *Server) serveSignIn(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, http.StatusBadRequest, "This sign-in form has expired. Start connecting again from your client.")
 		return
 	}
+	if !s.allowedRedirect(req.RedirectURI) {
+		s.renderError(w, http.StatusBadRequest, redirectNoLongerAllowed)
+		return
+	}
 	if r.PostForm.Get("action") == "deny" {
-		s.redirectError(w, r, req.RedirectURI, req.State, "access_denied", "the user cancelled the sign-in")
+		s.sendBack(w, req, url.Values{"error": {"access_denied"}, "error_description": {"the user cancelled the sign-in"}}, "Sign-in cancelled")
 		return
 	}
 
@@ -331,13 +412,13 @@ func (s *Server) serveSignIn(w http.ResponseWriter, r *http.Request) {
 	}
 	username, err := s.graylogUser(r.Context(), token)
 	if errors.Is(err, graylog.ErrInvalidCredentials) {
-		fmt.Fprintf(s.log, "oauth: sign-in refused: Graylog rejected the token client=%q identity=%q\n", req.ClientName, identityFrom(r.Context()))
+		fmt.Fprintf(s.log, "oauth: sign-in refused: Graylog rejected the token client=%q identity=%q %s\n", req.ClientName, identityFrom(r.Context()), source(r))
 		// 400, not 401: a 401 must carry an authentication challenge.
 		s.renderSignIn(w, r, http.StatusBadRequest, req, sealed, "Graylog did not accept this token. Check that it is complete and not revoked.")
 		return
 	}
 	if err != nil {
-		fmt.Fprintf(s.log, "oauth: sign-in failed: cannot check the token with Graylog: %q\n", err.Error())
+		fmt.Fprintf(s.log, "oauth: sign-in failed: cannot check the token with Graylog: %q %s\n", err.Error(), source(r))
 		s.renderSignIn(w, r, http.StatusBadGateway, req, sealed, "The server could not reach Graylog to check the token. Try again.")
 		return
 	}
@@ -359,8 +440,14 @@ func (s *Server) serveSignIn(w http.ResponseWriter, r *http.Request) {
 		s.renderError(w, http.StatusInternalServerError, "The server could not finish the sign-in.")
 		return
 	}
-	fmt.Fprintf(s.log, "oauth: sign-in graylog_user=%q client=%q identity=%q\n", grant.Username, grant.ClientName, grant.Identity)
-	s.redirect(w, r, req.RedirectURI, url.Values{"code": {code}}, req.State, http.StatusSeeOther)
+	fmt.Fprintf(s.log, "oauth: sign-in graylog_user=%q client=%q identity=%q %s\n", grant.Username, grant.ClientName, grant.Identity, source(r))
+	s.sendBack(w, req, url.Values{"code": {code}}, "Connected to Graylog")
+}
+
+// source says where r came from, for the log: RemoteAddr is the ingress, and
+// X-Forwarded-For, quoted, is a hint only, which the caller may have set.
+func source(r *http.Request) string {
+	return fmt.Sprintf("from %s (X-Forwarded-For %q)", r.RemoteAddr, r.Header.Get("X-Forwarded-For"))
 }
 
 // graylogUser returns the Graylog user a token belongs to.
@@ -370,13 +457,12 @@ func (s *Server) graylogUser(ctx context.Context, token string) (string, error) 
 	return s.cfg.Graylog.CloneWithAuth(s.cfg.GraylogURL, token, "token").CurrentUser(ctx)
 }
 
-// redirect sends the browser to redirectURI with params, state and the
-// issuer (RFC 9207) added to its query.
-func (s *Server) redirect(w http.ResponseWriter, r *http.Request, redirectURI string, params url.Values, state string, status int) {
+// clientURL returns redirectURI with params, state and the issuer (RFC 9207)
+// added to its query.
+func (s *Server) clientURL(redirectURI string, params url.Values, state string) (string, error) {
 	u, err := url.Parse(redirectURI)
 	if err != nil {
-		s.renderError(w, http.StatusBadRequest, "The redirect URI is invalid.")
-		return
+		return "", err
 	}
 	q := u.Query()
 	for k, v := range params {
@@ -387,13 +473,37 @@ func (s *Server) redirect(w http.ResponseWriter, r *http.Request, redirectURI st
 	}
 	q.Set("iss", s.issuer)
 	u.RawQuery = q.Encode()
-	w.Header().Set("Cache-Control", "no-store")
-	http.Redirect(w, r, u.String(), status)
+	return u.String(), nil
 }
 
-// redirectError sends an authorization error back to the client.
+// redirectError sends an authorization error back to the client with a
+// redirect. It answers GET requests only; see sendBack.
 func (s *Server) redirectError(w http.ResponseWriter, r *http.Request, redirectURI, state, code, description string) {
-	s.redirect(w, r, redirectURI, url.Values{"error": {code}, "error_description": {description}}, state, http.StatusFound)
+	target, err := s.clientURL(redirectURI, url.Values{"error": {code}, "error_description": {description}}, state)
+	if err != nil {
+		s.renderError(w, http.StatusBadRequest, "The redirect URI is invalid.")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, target, http.StatusFound)
+}
+
+// sendBack answers the sign-in form with a page that sends the browser back to
+// the client: to req's redirect URI with params, the state and the issuer.
+// RFC 6749 leaves the means to the server. A redirect will not do: browsers
+// apply the form page's CSP form-action to every redirect that follows the
+// form submission, so a redirect of the client's callback to another origin,
+// which the server cannot know, would be blocked.
+func (s *Server) sendBack(w http.ResponseWriter, req authRequest, params url.Values, heading string) {
+	target, err := s.clientURL(req.RedirectURI, params, req.State)
+	if err != nil {
+		s.renderError(w, http.StatusBadRequest, "The redirect URI is invalid.")
+		return
+	}
+	// The Refresh header goes to target as a page load: no form-action, and no
+	// script, which the page's CSP forbids. The page links there too.
+	w.Header().Set("Refresh", "0; url="+target)
+	s.renderReturn(w, req, target, heading)
 }
 
 // tokenResponse is a successful token endpoint response.
@@ -473,16 +583,23 @@ func (s *Server) serveToken(w http.ResponseWriter, r *http.Request) {
 
 // issueTokens answers with a new access token and refresh token for g. The
 // sign-in ends RefreshTTL after g.AuthTime, and neither token outlives it.
+// Sealed expiries have whole seconds: the access token's is rounded up, never
+// past the end, and expires_in rounded down, so the token lasts at least as
+// long as the client is told.
 func (s *Server) issueTokens(w http.ResponseWriter, g Grant, client string) {
 	now := s.now()
-	end := time.Unix(g.AuthTime, 0).Add(s.cfg.RefreshTTL)
-	if !now.Before(end) {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "the sign-in has expired: sign in again")
-		return
-	}
+	end := time.Unix(g.AuthTime, 0).Add(s.cfg.RefreshTTL).Truncate(time.Second)
 	accessExp := now.Add(s.cfg.AccessTTL)
+	if whole := accessExp.Truncate(time.Second); whole.Before(accessExp) {
+		accessExp = whole.Add(time.Second)
+	}
 	if accessExp.After(end) {
 		accessExp = end
+	}
+	expiresIn := int64(accessExp.Sub(now) / time.Second)
+	if expiresIn < 1 {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "the sign-in has expired: sign in again")
+		return
 	}
 	access, err := s.sealer.Seal(purposeAccess, g, accessExp)
 	if err != nil {
@@ -497,7 +614,7 @@ func (s *Server) issueTokens(w http.ResponseWriter, g Grant, client string) {
 	writeJSON(w, http.StatusOK, tokenResponse{
 		AccessToken:  access,
 		TokenType:    "Bearer",
-		ExpiresIn:    int64(accessExp.Sub(now) / time.Second),
+		ExpiresIn:    expiresIn,
 		RefreshToken: refresh,
 	})
 }

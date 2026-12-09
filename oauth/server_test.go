@@ -3,6 +3,7 @@ package oauth
 import (
 	"bytes"
 	"encoding/json"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -193,7 +194,10 @@ func (e *testEnv) authorize(t *testing.T, params url.Values) (*http.Response, st
 	return do(t, req)
 }
 
-var formRequestRe = regexp.MustCompile(`name="request" value="([^"]+)"`)
+var (
+	formRequestRe = regexp.MustCompile(`name="request" value="([^"]+)"`)
+	hrefRe        = regexp.MustCompile(`href="([^"]+)"`)
+)
 
 // formRequest returns the sealed request of the sign-in form in page.
 func formRequest(t *testing.T, page string) string {
@@ -213,14 +217,30 @@ func (e *testEnv) signIn(t *testing.T, clientID, redirectURI, graylogToken strin
 		t.Fatalf("authorize: %d\n%s", resp.StatusCode, page)
 	}
 	resp, page = e.postForm(t, AuthorizePath, url.Values{"request": {formRequest(t, page)}, "graylog_token": {graylogToken}, "action": {"allow"}})
-	if resp.StatusCode != http.StatusSeeOther {
-		t.Fatalf("sign-in: %d\n%s", resp.StatusCode, page)
+	return returnURL(t, resp, page)
+}
+
+// returnURL checks that resp answers the sign-in form with a page that sends
+// the browser back to the client, and returns where. A redirect would make the
+// browser apply the page's CSP form-action to the client's own redirects.
+func returnURL(t *testing.T, resp *http.Response, page string) *url.URL {
+	t.Helper()
+	target, ok := strings.CutPrefix(resp.Header.Get("Refresh"), "0; url=")
+	if resp.StatusCode != http.StatusOK || !ok || resp.Header.Get("Location") != "" {
+		t.Fatalf("sign-in: %d, Refresh %q, Location %q; want 200 with Refresh\n%s",
+			resp.StatusCode, resp.Header.Get("Refresh"), resp.Header.Get("Location"), page)
 	}
-	loc, err := url.Parse(resp.Header.Get("Location"))
+	if m := hrefRe.FindStringSubmatch(page); m == nil || html.UnescapeString(m[1]) != target {
+		t.Errorf("the page has no link to %s:\n%s", target, page)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'none'") {
+		t.Errorf("return page CSP = %q", csp)
+	}
+	u, err := url.Parse(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return loc
+	return u
 }
 
 func (e *testEnv) exchange(t *testing.T, clientID, code string) (int, map[string]any) {
@@ -350,7 +370,7 @@ func TestFullFlow(t *testing.T) {
 	h := resp.Header
 	if h.Get("X-Frame-Options") != "DENY" || h.Get("Cache-Control") != "no-store" ||
 		!strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors 'none'") ||
-		!strings.Contains(h.Get("Content-Security-Policy"), "form-action 'self' https://claude.ai") {
+		!strings.HasSuffix(h.Get("Content-Security-Policy"), "form-action 'self'") {
 		t.Errorf("sign-in page headers: %v", h)
 	}
 	if !strings.Contains(page, "Connect Claude to Graylog") || !strings.Contains(page, "claude.ai") {
@@ -358,10 +378,7 @@ func TestFullFlow(t *testing.T) {
 	}
 
 	resp, page = e.postForm(t, AuthorizePath, url.Values{"request": {formRequest(t, page)}, "graylog_token": {" " + testGoodToken + "\n"}, "action": {"allow"}})
-	if resp.StatusCode != http.StatusSeeOther {
-		t.Fatalf("sign-in: %d\n%s", resp.StatusCode, page)
-	}
-	loc, _ := url.Parse(resp.Header.Get("Location"))
+	loc := returnURL(t, resp, page)
 	if got := loc.Scheme + "://" + loc.Host + loc.Path; got != testRedirectURI {
 		t.Errorf("redirect to %s, want %s", got, testRedirectURI)
 	}
@@ -369,8 +386,8 @@ func TestFullFlow(t *testing.T) {
 	if q.Get("state") != "state-123" || q.Get("iss") != testIssuer || q.Get("code") == "" {
 		t.Errorf("redirect query = %v", q)
 	}
-	if strings.Contains(resp.Header.Get("Location"), testGoodToken) {
-		t.Error("the redirect reveals the Graylog token")
+	if strings.Contains(page, testGoodToken) || strings.Contains(loc.String(), testGoodToken) {
+		t.Error("the return page reveals the Graylog token")
 	}
 	if !strings.Contains(e.log.String(), `oauth: sign-in graylog_user="jdoe" client="Claude"`) {
 		t.Errorf("no sign-in log line: %q", e.log.String())
@@ -466,7 +483,8 @@ func TestVerifyAccessTokenRejects(t *testing.T) {
 	if _, err := e.srv.VerifyAccessToken(testGoodToken); err == nil {
 		t.Error("a raw Graylog token was accepted as an access token")
 	}
-	e.advance(time.Hour)
+	// The expiry is rounded up to a whole second.
+	e.advance(time.Hour + time.Second)
 	if _, err := e.srv.VerifyAccessToken(tok["access_token"].(string)); err == nil {
 		t.Error("an expired access token was accepted")
 	}
@@ -506,10 +524,10 @@ func TestSignInCancel(t *testing.T) {
 	e := newTestEnv(t, nil)
 	clientID := e.register(t, testRedirectURI)
 	_, page := e.authorize(t, authorizeParams(clientID, testRedirectURI))
-	resp, _ := e.postForm(t, AuthorizePath, url.Values{"request": {formRequest(t, page)}, "action": {"deny"}})
-	loc, _ := url.Parse(resp.Header.Get("Location"))
-	if resp.StatusCode != http.StatusFound || loc.Query().Get("error") != "access_denied" || loc.Query().Get("state") != "state-123" {
-		t.Errorf("cancel: %d %s, want a redirect with access_denied", resp.StatusCode, loc)
+	resp, page := e.postForm(t, AuthorizePath, url.Values{"request": {formRequest(t, page)}, "action": {"deny"}})
+	loc := returnURL(t, resp, page)
+	if loc.Query().Get("error") != "access_denied" || loc.Query().Get("state") != "state-123" || loc.Query().Get("iss") != testIssuer {
+		t.Errorf("cancel returns to %s, want access_denied", loc)
 	}
 }
 
@@ -702,10 +720,7 @@ func TestLongestRedirectURIAndState(t *testing.T) {
 		t.Fatalf("authorize: %d\n%s", resp.StatusCode, page)
 	}
 	resp, page = e.postForm(t, AuthorizePath, url.Values{"request": {formRequest(t, page)}, "graylog_token": {testGoodToken}, "action": {"allow"}})
-	if resp.StatusCode != http.StatusSeeOther {
-		t.Fatalf("sign-in: %d\n%s", resp.StatusCode, page)
-	}
-	loc, _ := url.Parse(resp.Header.Get("Location"))
+	loc := returnURL(t, resp, page)
 	status, out := e.token(t, url.Values{"grant_type": {"authorization_code"}, "code": {loc.Query().Get("code")},
 		"client_id": {clientID}, "redirect_uri": {redirectURI}, "code_verifier": {testVerifier}})
 	if status != http.StatusOK {
@@ -736,8 +751,119 @@ func TestAuthorizeDefaultsToOnlyRedirectURI(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("authorize: %d\n%s", resp.StatusCode, page)
 	}
-	resp, _ = e.postForm(t, AuthorizePath, url.Values{"request": {formRequest(t, page)}, "action": {"deny"}})
-	if loc := resp.Header.Get("Location"); !strings.HasPrefix(loc, testRedirectURI+"?") {
-		t.Errorf("Location = %q, want the registered redirect URI", loc)
+	resp, page = e.postForm(t, AuthorizePath, url.Values{"request": {formRequest(t, page)}, "action": {"deny"}})
+	if loc := returnURL(t, resp, page).String(); !strings.HasPrefix(loc, testRedirectURI+"?") {
+		t.Errorf("returns to %q, want the registered redirect URI", loc)
+	}
+}
+
+// A redirect host removed from RedirectHosts stops working at once: client IDs
+// registered before never expire and carry their redirect URIs, so the
+// authorization request and the sign-in check them against the current list.
+func TestRedirectHostNoLongerAllowed(t *testing.T) {
+	e := newTestEnv(t, nil)
+	const removed = "https://claude.com/api/mcp/auth_callback"
+	clientID := e.register(t, removed)
+	_, page := e.authorize(t, authorizeParams(clientID, removed))
+	request := formRequest(t, page)
+
+	e.srv.cfg.RedirectHosts = []string{"claude.ai"}
+	resp, page := e.authorize(t, authorizeParams(clientID, removed))
+	if resp.StatusCode != http.StatusBadRequest || resp.Header.Get("Location") != "" || !strings.Contains(page, "no longer allows") {
+		t.Errorf("authorize: %d, Location %q; want 400 on the server's page\n%s", resp.StatusCode, resp.Header.Get("Location"), page)
+	}
+	resp, page = e.postForm(t, AuthorizePath, url.Values{"request": {request}, "graylog_token": {testGoodToken}, "action": {"allow"}})
+	if resp.StatusCode != http.StatusBadRequest || resp.Header.Get("Refresh") != "" || !strings.Contains(page, "no longer allows") {
+		t.Errorf("sign-in with an earlier form: %d, Refresh %q; want 400 on the server's page\n%s", resp.StatusCode, resp.Header.Get("Refresh"), page)
+	}
+}
+
+// Every sign-in line says where the request came from, so that someone trying
+// tokens can be found in the log.
+func TestSignInLogsSource(t *testing.T) {
+	e := newTestEnv(t, nil)
+	clientID := e.register(t, testRedirectURI)
+	_, page := e.authorize(t, authorizeParams(clientID, testRedirectURI))
+	request := formRequest(t, page)
+	for _, tc := range []struct {
+		name, token, line string
+		down              bool
+	}{
+		{"refused", "wrong-token", "oauth: sign-in refused", false},
+		{"failed", testGoodToken, "oauth: sign-in failed", true},
+		{"signed in", testGoodToken, "oauth: sign-in graylog_user=", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e.graylog.set(func(f *fakeGraylog) { f.down = tc.down })
+			form := url.Values{"request": {request}, "graylog_token": {tc.token}, "action": {"allow"}}
+			req, _ := http.NewRequest(http.MethodPost, e.ts.URL+AuthorizePath, strings.NewReader(form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("X-Forwarded-For", `203.0.113.7", forged="x`)
+			do(t, req)
+			var line string
+			for l := range strings.Lines(e.log.String()) {
+				if strings.HasPrefix(l, tc.line) {
+					line = l
+				}
+			}
+			if !strings.Contains(line, " from 127.0.0.1:") || !strings.Contains(line, `(X-Forwarded-For "203.0.113.7\", forged=\"x")`) {
+				t.Errorf("log line %q does not say where the request came from", line)
+			}
+		})
+	}
+}
+
+// Browser-based clients, such as MCP Inspector, call registration and the
+// token endpoint from another origin.
+func TestCORS(t *testing.T) {
+	e := newTestEnv(t, nil)
+	for _, path := range []string{RegisterPath, TokenPath, MetadataPath} {
+		req, _ := http.NewRequest(http.MethodOptions, e.ts.URL+path, nil)
+		req.Header.Set("Origin", "http://localhost:6274")
+		req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+		req.Header.Set("Access-Control-Request-Headers", "content-type,mcp-protocol-version")
+		resp, _ := do(t, req)
+		h := resp.Header
+		if resp.StatusCode != http.StatusNoContent || h.Get("Access-Control-Allow-Origin") != "*" ||
+			!strings.Contains(h.Get("Access-Control-Allow-Headers"), "Content-Type") ||
+			!strings.Contains(h.Get("Access-Control-Allow-Headers"), "MCP-Protocol-Version") {
+			t.Errorf("preflight of %s: %d %v", path, resp.StatusCode, h)
+		}
+	}
+	resp, _ := e.postJSON(t, RegisterPath, `{"redirect_uris":["`+testRedirectURI+`"]}`)
+	if resp.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Errorf("registration response headers: %v", resp.Header)
+	}
+	resp, _ = e.postForm(t, TokenPath, url.Values{"grant_type": {"refresh_token"}})
+	if resp.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Errorf("token error response headers: %v", resp.Header)
+	}
+}
+
+// expires_in never promises more than the access token holds: the token's
+// expiry has whole seconds, and a sign-in about to end gets no token at all.
+func TestExpiresInNeverOverstatesTheToken(t *testing.T) {
+	e := newTestEnv(t, nil)
+	clock := &atomic.Int64{}
+	start := time.Unix(1_900_000_000, 700_000_000)
+	clock.Store(start.UnixNano())
+	e.srv.now = func() time.Time { return time.Unix(0, clock.Load()) }
+
+	clientID, tok := e.fullSignIn(t)
+	expiresIn := time.Duration(tok["expires_in"].(float64)) * time.Second
+	if expiresIn != time.Hour {
+		t.Errorf("expires_in = %s, want 1h", expiresIn)
+	}
+	clock.Store(start.Add(expiresIn - time.Nanosecond).UnixNano())
+	if _, err := e.srv.VerifyAccessToken(tok["access_token"].(string)); err != nil {
+		t.Errorf("the access token expired before expires_in: %v", err)
+	}
+
+	// The sign-in ends 30 days after it happened, in whole seconds.
+	end := time.Unix(start.Unix(), 0).Add(30 * 24 * time.Hour)
+	clock.Store(end.Add(-300 * time.Millisecond).UnixNano())
+	status, out := e.token(t, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tok["refresh_token"].(string)}, "client_id": {clientID}})
+	if status != http.StatusBadRequest || out["error"] != "invalid_grant" {
+		t.Errorf("refresh 300ms before the sign-in ends: %d %v, want invalid_grant", status, out)
 	}
 }

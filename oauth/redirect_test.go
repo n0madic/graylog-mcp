@@ -9,15 +9,14 @@ var testRedirectHosts = []string{"claude.ai", "claude.com"}
 
 func TestValidRedirectURI(t *testing.T) {
 	tests := map[string]bool{
-		"https://claude.ai/api/mcp/auth_callback":  true,
-		"https://claude.com/api/mcp/auth_callback": true,
-		"https://CLAUDE.AI/api/mcp/auth_callback":  true,
-		"http://127.0.0.1:53412/callback/abc":      true,
-		"http://localhost:8765/callback":           true,
-		"http://localhost/callback":                true,
-		"http://LOCALHOST:8765/callback":           true,
-		// Chrome blocks the redirect back to these: CSP cannot name them.
-		"http://[::1]:9000/callback":                                     false,
+		"https://claude.ai/api/mcp/auth_callback":                        true,
+		"https://claude.com/api/mcp/auth_callback":                       true,
+		"https://CLAUDE.AI/api/mcp/auth_callback":                        true,
+		"http://127.0.0.1:53412/callback/abc":                            true,
+		"http://localhost:8765/callback":                                 true,
+		"http://localhost/callback":                                      true,
+		"http://LOCALHOST:8765/callback":                                 true,
+		"http://[::1]:9000/callback":                                     true,
 		"https://evil.example.com/callback":                              false,
 		"https://claude.ai.evil.example.com/callback":                    false,
 		"https://claude.ai:8443/api/mcp/auth_callback":                   false,
@@ -43,7 +42,8 @@ func TestValidRedirectURI(t *testing.T) {
 // RFC 8252 7.3: a native client picks its loopback port at run time, so the
 // port of a loopback redirect URI does not have to match the registered one.
 func TestMatchRedirectURI(t *testing.T) {
-	registered := []string{"https://claude.ai/api/mcp/auth_callback", "http://127.0.0.1/callback", "http://localhost:3000/cb?x=1"}
+	registered := []string{"https://claude.ai/api/mcp/auth_callback", "http://127.0.0.1/callback", "http://localhost:3000/cb?x=1",
+		"http://LocalHost/up", "http://[::1]:8000/v6"}
 	tests := map[string]bool{
 		"https://claude.ai/api/mcp/auth_callback":  true,
 		"https://claude.ai/api/mcp/auth_callback/": false,
@@ -54,11 +54,16 @@ func TestMatchRedirectURI(t *testing.T) {
 		"http://localhost:61234/callback":          false,
 		"http://localhost:4000/cb?x=1":             true,
 		"http://localhost:4000/cb?x=2":             false,
-		"https://127.0.0.1:61234/callback":         false,
-		"http://x@127.0.0.1:61234/callback":        false,
-		"http://127.0.0.1:61234/callback#f":        false,
-		"http://127.0.0.1:61234/callback#":         false,
-		"":                                         false,
+		// Host names are case-insensitive, as at registration.
+		"http://LOCALHOST:4000/cb?x=1":      true,
+		"http://localhost:5000/up":          true,
+		"http://[::1]:9000/v6":              true,
+		"http://127.0.0.1:9000/v6":          false,
+		"https://127.0.0.1:61234/callback":  false,
+		"http://x@127.0.0.1:61234/callback": false,
+		"http://127.0.0.1:61234/callback#f": false,
+		"http://127.0.0.1:61234/callback#":  false,
+		"":                                  false,
 	}
 	for uri, want := range tests {
 		if got := matchRedirectURI(uri, registered); got != want {

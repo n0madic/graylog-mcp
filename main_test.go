@@ -643,7 +643,7 @@ func TestAccessModeAuditsCallerThroughMCPServer(t *testing.T) {
 	s.AddTool(mcp.NewTool("echo"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return mcp.NewToolResultText("identity " + identityFromContext(ctx)), nil
 	})
-	httpSrv := newMCPHTTPServer(s)
+	httpSrv := newMCPHTTPServer(s, nil)
 	v := &fakeVerifier{token: "good", identity: "user@example.com"}
 	ts := httptest.NewServer(accessMiddleware(v, testGraylogURL, graylog.NewClient("", "", "", false, time.Second), newServiceClient())(httpSrv))
 	defer ts.Close()
@@ -707,7 +707,7 @@ func TestHTTPModesServeBothProtocolEras(t *testing.T) {
 		}
 		return mcp.NewToolResultText("graylog client present"), nil
 	})
-	httpSrv := newMCPHTTPServer(s)
+	httpSrv := newMCPHTTPServer(s, nil)
 
 	plainCfg := &config.Config{GraylogURL: testGraylogURL}
 	middlewares := map[string]struct {
@@ -777,11 +777,47 @@ func TestHTTPModesServeBothProtocolEras(t *testing.T) {
 func TestMCPHTTPServerRefusesOversizedBody(t *testing.T) {
 	cfg := &config.Config{GraylogURL: testGraylogURL}
 	s := server.NewMCPServer("graylog-mcp", "test")
-	ts := httptest.NewServer(authMiddleware(cfg, httpBaseClient(cfg))(newMCPHTTPServer(s)))
+	ts := httptest.NewServer(authMiddleware(cfg, httpBaseClient(cfg))(newMCPHTTPServer(s, nil)))
 	defer ts.Close()
 
 	status, body := postMCP(t, ts, strings.Repeat("x", maxRequestBodySize+1), map[string]string{"Authorization": "Bearer graylog-token"})
 	if status != http.StatusRequestEntityTooLarge {
 		t.Errorf("status %d, want 413: %s", status, body)
+	}
+}
+
+// mcp-go refuses a request that arrives over loopback with a Host that is not
+// a loopback one, as a proxy on the same host that keeps the public Host header
+// sends it. Listing the host lets it through; any other Host is then refused.
+func TestMCPHTTPServerAllowedHosts(t *testing.T) {
+	const ping = `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+	tests := []struct {
+		name    string
+		allowed []string
+		host    string
+		want    int
+	}{
+		{"public host by default", nil, "graylog-mcp.example.com", http.StatusForbidden},
+		{"allowed public host", []string{"graylog-mcp.example.com"}, "graylog-mcp.example.com", http.StatusOK},
+		{"other host", []string{"graylog-mcp.example.com"}, "evil.example.com", http.StatusForbidden},
+		{"loopback host", []string{"graylog-mcp.example.com"}, "localhost:8090", http.StatusOK},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(newMCPHTTPServer(server.NewMCPServer("graylog-mcp", "test"), tc.allowed))
+			defer ts.Close()
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(ping))
+			req.Host = tc.host
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				t.Errorf("status %d, want %d", resp.StatusCode, tc.want)
+			}
+		})
 	}
 }

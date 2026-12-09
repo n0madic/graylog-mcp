@@ -32,6 +32,7 @@ var graylogEnvVars = []string{
 	"GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS",
 	"GRAYLOG_MCP_OAUTH_ACCESS_TTL",
 	"GRAYLOG_MCP_OAUTH_REFRESH_TTL",
+	"GRAYLOG_MCP_ALLOWED_HOSTS",
 }
 
 // clearGraylogEnv unsets every configuration env var for the test, so the
@@ -545,20 +546,23 @@ func TestLoad_OAuthLocalhostPublicURL(t *testing.T) {
 
 func TestLoad_OAuthRejects(t *testing.T) {
 	tests := map[string]map[string]string{
-		"key not base64":            {"GRAYLOG_MCP_OAUTH_KEY": "not base64!"},
-		"key too short":             {"GRAYLOG_MCP_OAUTH_KEY": base64.StdEncoding.EncodeToString(make([]byte, 16))},
-		"no public url":             {"GRAYLOG_MCP_PUBLIC_URL": ""},
-		"plain http public url":     {"GRAYLOG_MCP_PUBLIC_URL": "http://graylog-mcp.example.com"},
-		"public url with path":      {"GRAYLOG_MCP_PUBLIC_URL": "https://graylog-mcp.example.com/mcp"},
-		"public url with query":     {"GRAYLOG_MCP_PUBLIC_URL": "https://graylog-mcp.example.com?x=1"},
-		"public url with userinfo":  {"GRAYLOG_MCP_PUBLIC_URL": "https://user@graylog-mcp.example.com"},
-		"public url without host":   {"GRAYLOG_MCP_PUBLIC_URL": "https://"},
-		"no graylog url":            {"GRAYLOG_URL": ""},
-		"zero access ttl":           {"GRAYLOG_MCP_OAUTH_ACCESS_TTL": "0s"},
-		"negative refresh ttl":      {"GRAYLOG_MCP_OAUTH_REFRESH_TTL": "-1h"},
-		"redirect host with scheme": {"GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS": "https://claude.ai"},
-		"redirect host with port":   {"GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS": "claude.ai:443"},
-		"empty redirect host":       {"GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS": "claude.ai,,claude.com"},
+		"key not base64":           {"GRAYLOG_MCP_OAUTH_KEY": "not base64!"},
+		"key too short":            {"GRAYLOG_MCP_OAUTH_KEY": base64.StdEncoding.EncodeToString(make([]byte, 16))},
+		"no public url":            {"GRAYLOG_MCP_PUBLIC_URL": ""},
+		"plain http public url":    {"GRAYLOG_MCP_PUBLIC_URL": "http://graylog-mcp.example.com"},
+		"public url with path":     {"GRAYLOG_MCP_PUBLIC_URL": "https://graylog-mcp.example.com/mcp"},
+		"public url with query":    {"GRAYLOG_MCP_PUBLIC_URL": "https://graylog-mcp.example.com?x=1"},
+		"public url with userinfo": {"GRAYLOG_MCP_PUBLIC_URL": "https://user@graylog-mcp.example.com"},
+		"public url without host":  {"GRAYLOG_MCP_PUBLIC_URL": "https://"},
+		"public url with fragment": {"GRAYLOG_MCP_PUBLIC_URL": "https://graylog-mcp.example.com#x"},
+		// url.Parse drops an empty fragment, but the issuer would keep the "#".
+		"public url with empty fragment": {"GRAYLOG_MCP_PUBLIC_URL": "https://graylog-mcp.example.com#"},
+		"no graylog url":                 {"GRAYLOG_URL": ""},
+		"zero access ttl":                {"GRAYLOG_MCP_OAUTH_ACCESS_TTL": "0s"},
+		"negative refresh ttl":           {"GRAYLOG_MCP_OAUTH_REFRESH_TTL": "-1h"},
+		"redirect host with scheme":      {"GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS": "https://claude.ai"},
+		"redirect host with port":        {"GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS": "claude.ai:443"},
+		"empty redirect host":            {"GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS": "claude.ai,,claude.com"},
 	}
 	for name, env := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -680,5 +684,65 @@ func TestLoad_GateAndOAuthSecretFlagsWarn(t *testing.T) {
 		if !strings.Contains(warnings, "WARNING: "+flag+" passed via CLI flag") {
 			t.Errorf("missing %s warning; stderr:\n%s", flag, warnings)
 		}
+	}
+}
+
+// GRAYLOG_MCP_ALLOWED_HOSTS lets a proxy on the same host forward to /mcp over
+// loopback with the public Host header, in every http mode.
+func TestLoad_AllowedHosts(t *testing.T) {
+	for name, setup := range map[string]func(*testing.T){
+		"plain http": func(t *testing.T) { clearGraylogEnv(t); t.Setenv("GRAYLOG_MCP_TRANSPORT", "http") },
+		"access":     setAccessHTTPEnv,
+		"oauth":      setOAuthHTTPEnv,
+	} {
+		t.Run(name, func(t *testing.T) {
+			setup(t)
+			cfg, err := load(t, false)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.AllowedHosts != nil {
+				t.Errorf("AllowedHosts = %q by default, want none", cfg.AllowedHosts)
+			}
+			t.Setenv("GRAYLOG_MCP_ALLOWED_HOSTS", " graylog-mcp.example.com , [::1]:8090 ")
+			if cfg, err = load(t, false); err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if want := []string{"graylog-mcp.example.com", "[::1]:8090"}; !slices.Equal(cfg.AllowedHosts, want) {
+				t.Errorf("AllowedHosts = %q, want %q", cfg.AllowedHosts, want)
+			}
+		})
+	}
+}
+
+func TestLoad_AllowedHostsRejects(t *testing.T) {
+	for name, value := range map[string]string{
+		"scheme":      "https://graylog-mcp.example.com",
+		"path":        "graylog-mcp.example.com/mcp",
+		"userinfo":    "user@graylog-mcp.example.com",
+		"empty entry": "graylog-mcp.example.com,,localhost",
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearGraylogEnv(t)
+			t.Setenv("GRAYLOG_MCP_TRANSPORT", "http")
+			t.Setenv("GRAYLOG_MCP_ALLOWED_HOSTS", value)
+			if _, err := load(t, false); err == nil {
+				t.Error("expected an error")
+			}
+		})
+	}
+}
+
+func TestLoad_AllowedHostsIgnoredOutsideHTTP(t *testing.T) {
+	clearGraylogEnv(t)
+	t.Setenv("GRAYLOG_URL", "https://graylog.example.com")
+	t.Setenv("GRAYLOG_TOKEN", "mytoken")
+	t.Setenv("GRAYLOG_MCP_ALLOWED_HOSTS", "https://not-a-host")
+	cfg, warnings, err := loadWithWarnings(t, false)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.AllowedHosts != nil || !strings.Contains(warnings, "GRAYLOG_MCP_ALLOWED_HOSTS is ignored outside the http server") {
+		t.Errorf("AllowedHosts = %q, warnings %q", cfg.AllowedHosts, warnings)
 	}
 }

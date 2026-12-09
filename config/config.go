@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/urfave/cli/v3"
+
+	"github.com/n0madic/graylog-mcp/oauth"
 )
 
 const (
@@ -18,8 +20,6 @@ const (
 	defaultBind               = "0.0.0.0:8090"
 	defaultOAuthRedirectHosts = "claude.ai,claude.com"
 
-	// oauthKeySize is the AES-256 key size of GRAYLOG_MCP_OAUTH_KEY.
-	oauthKeySize = 32
 	// minAuthTokenLength keeps a guessable value out of GRAYLOG_MCP_AUTH_TOKENS.
 	minAuthTokenLength = 16
 )
@@ -54,6 +54,13 @@ type Config struct {
 	OAuthRedirectHosts []string      // https hosts allowed in redirect URIs; loopback http is always allowed
 	OAuthAccessTTL     time.Duration // lifetime of an access token
 	OAuthRefreshTTL    time.Duration // lifetime of a sign-in, counted from it; refreshing does not extend it
+
+	// AllowedHosts are the Host header values /mcp accepts besides loopback
+	// ones; when set, every other Host is refused. Without them mcp-go's DNS
+	// rebinding protection refuses only requests that arrive over loopback
+	// with another Host, such as those of a proxy on the same host that keeps
+	// the public Host header.
+	AllowedHosts []string
 }
 
 // AccessAuth reports whether the http server authenticates requests with
@@ -104,6 +111,7 @@ func Flags() []cli.Flag {
 		&cli.StringFlag{Name: "oauth-redirect-hosts", Value: defaultOAuthRedirectHosts, Usage: "Comma-separated https hosts OAuth clients may redirect to; loopback http is always allowed", Sources: cli.EnvVars("GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS")},
 		&cli.DurationFlag{Name: "oauth-access-ttl", Value: time.Hour, Usage: "Lifetime of an OAuth access token", Sources: cli.EnvVars("GRAYLOG_MCP_OAUTH_ACCESS_TTL")},
 		&cli.DurationFlag{Name: "oauth-refresh-ttl", Value: 30 * 24 * time.Hour, Usage: "Lifetime of an OAuth sign-in; refreshing does not extend it", Sources: cli.EnvVars("GRAYLOG_MCP_OAUTH_REFRESH_TTL")},
+		&cli.StringFlag{Name: "allowed-hosts", Usage: "Comma-separated Host header values /mcp accepts besides loopback ones, e.g. the public host name behind a proxy on the same host; any other Host is refused (http transport only)", Sources: cli.EnvVars("GRAYLOG_MCP_ALLOWED_HOSTS")},
 	}
 }
 
@@ -132,6 +140,7 @@ func Load(cmd *cli.Command, oneShot bool) (*Config, error) {
 	authTokens := strings.TrimSpace(secret(cmd, "auth-tokens", authTokensEnv, warnings))
 	oauthKey := strings.TrimSpace(secret(cmd, "oauth-key", oauthKeyEnv, warnings))
 	redirectHosts := cmd.String("oauth-redirect-hosts")
+	allowedHosts := strings.TrimSpace(cmd.String("allowed-hosts"))
 	// An empty env var means "not set", but urfave/cli reads it as an empty string.
 	if cfg.Transport == "" {
 		cfg.Transport = defaultTransport
@@ -178,8 +187,17 @@ func Load(cmd *cli.Command, oneShot bool) (*Config, error) {
 		fmt.Fprintf(warnings, "WARNING: X-Auth-Token and OAuth settings are ignored outside the http server.\n")
 		authTokens, oauthKey, cfg.PublicURL = "", "", ""
 	}
+	if !httpServer && allowedHosts != "" {
+		fmt.Fprintf(warnings, "WARNING: GRAYLOG_MCP_ALLOWED_HOSTS is ignored outside the http server.\n")
+		allowedHosts = ""
+	}
 	if authTokens != "" {
 		if err := cfg.parseAuthTokens(authTokens); err != nil {
+			return nil, err
+		}
+	}
+	if allowedHosts != "" {
+		if err := cfg.parseAllowedHosts(allowedHosts); err != nil {
 			return nil, err
 		}
 	}
@@ -269,11 +287,24 @@ func (c *Config) parseAuthTokens(raw string) error {
 	return nil
 }
 
+// parseAllowedHosts sets AllowedHosts from the comma-separated value of
+// GRAYLOG_MCP_ALLOWED_HOSTS: host names or host:port, as a Host header has them.
+func (c *Config) parseAllowedHosts(raw string) error {
+	for _, host := range strings.Split(raw, ",") {
+		host = strings.TrimSpace(host)
+		if host == "" || strings.ContainsAny(host, "/@?# ") {
+			return fmt.Errorf("GRAYLOG_MCP_ALLOWED_HOSTS must list host names or host:port, e.g. graylog-mcp.example.com, got %q", raw)
+		}
+		c.AllowedHosts = append(c.AllowedHosts, host)
+	}
+	return nil
+}
+
 // parseOAuth sets and checks the settings of the built-in OAuth server.
 func (c *Config) parseOAuth(rawKey, redirectHosts string) error {
 	key, err := base64.StdEncoding.DecodeString(rawKey)
-	if err != nil || len(key) != oauthKeySize {
-		return fmt.Errorf("GRAYLOG_MCP_OAUTH_KEY must be %d random bytes in base64, e.g. from openssl rand -base64 %d", oauthKeySize, oauthKeySize)
+	if err != nil || len(key) != oauth.KeySize {
+		return fmt.Errorf("GRAYLOG_MCP_OAUTH_KEY must be %d random bytes in base64, e.g. from openssl rand -base64 %d", oauth.KeySize, oauth.KeySize)
 	}
 	c.OAuthKey = key
 
@@ -302,8 +333,10 @@ func validatePublicURL(raw string) error {
 	if raw == "" {
 		return fmt.Errorf("GRAYLOG_MCP_PUBLIC_URL is required with OAuth")
 	}
+	// The issuer and every endpoint URL are built from raw, so it must not
+	// keep an empty query or fragment, which url.Parse drops.
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || strings.ContainsAny(raw, "?#") {
 		return fmt.Errorf("GRAYLOG_MCP_PUBLIC_URL must be an origin like https://graylog-mcp.example.com, got %q", raw)
 	}
 	switch u.Scheme {

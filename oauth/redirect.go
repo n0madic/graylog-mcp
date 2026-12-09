@@ -22,10 +22,10 @@ const (
 	defaultClientName = "MCP client"
 )
 
-// validRedirectURI reports whether a client may register uri: https on one of
-// httpsHosts without an explicit port, or http on localhost or 127.0.0.1 (any
-// port, for native clients such as Claude Code and Codex). Userinfo and
-// fragments are refused.
+// validRedirectURI reports whether a client may register uri, and whether the
+// server may still send a browser to it: https on one of httpsHosts without an
+// explicit port, or http on a loopback host (any port, for native clients such
+// as Claude Code and Codex). Userinfo and fragments are refused.
 func validRedirectURI(uri string, httpsHosts []string) bool {
 	if len(uri) > maxRedirectURILength {
 		return false
@@ -43,18 +43,17 @@ func validRedirectURI(uri string, httpsHosts []string) bool {
 	return false
 }
 
-// isLoopbackHost reports whether host is a loopback host a redirect may use:
-// localhost or 127.0.0.1. Other loopback addresses, [::1] among them, are
-// refused: the sign-in page's CSP form-action cannot name them (CSP takes no
-// IPv6 literals and matches no IP address but 127.0.0.1), so the browser would
-// block the redirect back to the client.
+// isLoopbackHost reports whether host, as url.URL.Hostname returns it, is a
+// loopback host a native client listens on: localhost, 127.0.0.1 or ::1
+// (RFC 8252 section 7.3).
 func isLoopbackHost(host string) bool {
-	return strings.EqualFold(host, "localhost") || host == "127.0.0.1"
+	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
 }
 
 // matchRedirectURI reports whether uri, from an authorization request, is one
 // of the registered URIs. URIs match exactly, except that the port of an http
-// loopback URI is ignored (RFC 8252 section 7.3).
+// loopback URI is ignored (RFC 8252 section 7.3) and its host compared without
+// case, as at registration.
 func matchRedirectURI(uri string, registered []string) bool {
 	if uri == "" {
 		return false
@@ -69,7 +68,7 @@ func matchRedirectURI(uri string, registered []string) bool {
 	}
 	for _, r := range registered {
 		ru, err := url.Parse(r)
-		if err == nil && ru.Scheme == "http" && ru.Hostname() == u.Hostname() &&
+		if err == nil && ru.Scheme == "http" && strings.EqualFold(ru.Hostname(), u.Hostname()) &&
 			ru.EscapedPath() == u.EscapedPath() && ru.RawQuery == u.RawQuery {
 			return true
 		}

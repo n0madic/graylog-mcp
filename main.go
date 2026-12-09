@@ -103,7 +103,7 @@ func runServer(cfg *config.Config) error {
 		// sees tool results.
 		tools.RegisterAll(s, clientFromContext)
 
-		handler, err := newHTTPHandler(cfg, newMCPHTTPServer(s))
+		handler, err := newHTTPHandler(cfg, newMCPHTTPServer(s, cfg.AllowedHosts))
 		if err != nil {
 			return err
 		}
@@ -115,6 +115,9 @@ func runServer(cfg *config.Config) error {
 		fmt.Fprintf(os.Stderr, "WARNING: HTTP transport runs without TLS. Credentials and tokens in request headers are transmitted in plaintext. Use a TLS-terminating reverse proxy in production.\n")
 		if len(cfg.AuthTokens) > 0 {
 			fmt.Fprintf(os.Stderr, "%s: MCP requests need one of %d shared tokens\n", authTokenHeader, len(cfg.AuthTokens))
+		}
+		if len(cfg.AllowedHosts) > 0 {
+			fmt.Fprintf(os.Stderr, "MCP requests need a loopback Host or one of %s\n", strings.Join(cfg.AllowedHosts, ", "))
 		}
 		if oauthMode {
 			fmt.Fprintf(os.Stderr, "OAuth: issuer %s; users sign in at %s%s with their own Graylog token\n", cfg.PublicURL, cfg.PublicURL, oauth.AuthorizePath)
@@ -155,12 +158,16 @@ func runServer(cfg *config.Config) error {
 }
 
 // newMCPHTTPServer serves s over Streamable HTTP without sessions, so any
-// replica can answer any request.
-func newMCPHTTPServer(s *server.MCPServer) *server.StreamableHTTPServer {
+// replica can answer any request. mcp-go protects it against DNS rebinding:
+// without allowedHosts it refuses requests that arrive over loopback with a
+// Host that is not a loopback one; with them, every request whose Host is
+// neither a loopback one nor listed.
+func newMCPHTTPServer(s *server.MCPServer, allowedHosts []string) *server.StreamableHTTPServer {
 	return server.NewStreamableHTTPServer(s,
 		server.WithEndpointPath("/mcp"),
 		server.WithStateLess(true),
 		server.WithMaxRequestBodyBytes(maxRequestBodySize),
+		server.WithAllowedHosts(allowedHosts...),
 	)
 }
 
@@ -180,6 +187,20 @@ func newStaticClient(cfg *config.Config) *graylog.Client {
 // non-positive timeout in http transport).
 func httpWriteTimeout(graylogTimeout time.Duration) time.Duration {
 	return max(tools.MaxGraylogCallsPerTool*graylogTimeout, 0) + 10*time.Second
+}
+
+// graylogURLHeader names the Graylog server of a plain http request, when the
+// server has no GRAYLOG_URL of its own.
+const graylogURLHeader = "X-Graylog-URL"
+
+// rejectGraylogURLHeader answers 400 and returns true when r names a Graylog
+// server to a server with a pinned GRAYLOG_URL.
+func rejectGraylogURLHeader(w http.ResponseWriter, r *http.Request) bool {
+	if r.Header.Get(graylogURLHeader) == "" {
+		return false
+	}
+	writeJSONError(w, graylogURLHeader+" is not allowed: server has a fixed Graylog URL", http.StatusBadRequest)
+	return true
 }
 
 // writeJSONError writes a JSON error response. The message is JSON-encoded to
@@ -219,13 +240,12 @@ func authMiddleware(cfg *config.Config, baseClient *graylog.Client) func(http.Ha
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
 
-			rawGraylogURL := r.Header.Get("X-Graylog-URL")
+			rawGraylogURL := r.Header.Get(graylogURLHeader)
 			graylogURL := cfg.GraylogURL
 
 			if graylogURL != "" {
 				// Pinned URL: the server is not an open proxy to arbitrary hosts.
-				if rawGraylogURL != "" {
-					writeJSONError(w, "X-Graylog-URL is not allowed: server has a fixed Graylog URL", http.StatusBadRequest)
+				if rejectGraylogURLHeader(w, r) {
 					return
 				}
 				if err := validateGraylogURL(graylogURL); err != nil {

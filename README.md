@@ -69,9 +69,10 @@ The server is configured via environment variables or CLI flags. CLI flags take 
 | `GRAYLOG_MCP_AUTH_TOKENS` | `--auth-tokens` | No | - | Comma-separated shared tokens, at least 16 characters each; every MCP request must send one in `X-Auth-Token` (http transport only; see [Shared token gate](#shared-token-gate)) |
 | `GRAYLOG_MCP_OAUTH_KEY` | `--oauth-key` | No | - | Base64 of 32 random bytes (`openssl rand -base64 32`); turns on the [built-in OAuth sign-in](#built-in-oauth-sign-in) (http transport only) |
 | `GRAYLOG_MCP_PUBLIC_URL` | `--public-url` | With the OAuth key | - | Origin clients reach the server at, e.g. `https://graylog-mcp.example.com` (`http` only for localhost) |
-| `GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS` | `--oauth-redirect-hosts` | No | `claude.ai,claude.com` | https hosts OAuth clients may redirect to; `http` redirects to `localhost` and `127.0.0.1` are always allowed |
+| `GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS` | `--oauth-redirect-hosts` | No | `claude.ai,claude.com` | https hosts OAuth clients may redirect to; `http` redirects to `localhost`, `127.0.0.1` and `[::1]` are always allowed |
 | `GRAYLOG_MCP_OAUTH_ACCESS_TTL` | `--oauth-access-ttl` | No | `1h` | Lifetime of an OAuth access token |
 | `GRAYLOG_MCP_OAUTH_REFRESH_TTL` | `--oauth-refresh-ttl` | No | `720h` | Lifetime of an OAuth sign-in, counted from it; refreshing does not extend it |
+| `GRAYLOG_MCP_ALLOWED_HOSTS` | `--allowed-hosts` | No | - | Comma-separated `Host` header values (`host` or `host:port`) the MCP endpoint accepts besides loopback ones; when set, any other `Host` gets 403 (http transport only; see [http](#http-streamable-http)) |
 
 As with `GRAYLOG_PASSWORD` and `GRAYLOG_TOKEN`, pass `GRAYLOG_MCP_AUTH_TOKENS` and `GRAYLOG_MCP_OAUTH_KEY` as environment variables: their flags show in process listings.
 
@@ -94,7 +95,7 @@ The binary is spawned as a subprocess by the MCP client. Credentials are configu
 
 The server listens for HTTP connections on `/mcp` using the [MCP Streamable HTTP transport](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports#streamable-http), without sessions, so any replica answers any request. It serves clients of the 2025 protocol versions and of 2026-07-28 from the same endpoint; a reverse proxy must pass the `Mcp-*` request headers through. Designed for containerized deployments and tools like n8n that connect to MCP servers over the network.
 
-The MCP endpoint answers 403 to a request that arrives on a loopback connection with a `Host` that is not a loopback name (protection against DNS rebinding). A proxy in another container or pod is not affected; a proxy that forwards to `127.0.0.1` with the public `Host` header is.
+The MCP endpoint answers 403 to a request that arrives on a loopback connection with a `Host` that is not a loopback name (protection against DNS rebinding). A proxy in another pod or on another host is not affected. A proxy that reaches the server over loopback, such as a sidecar in the same pod or `cloudflared` on the same host forwarding to `localhost`, is, when it keeps the public `Host` header: list that host in `GRAYLOG_MCP_ALLOWED_HOSTS`, or let the proxy send `Host: localhost`. With `GRAYLOG_MCP_ALLOWED_HOSTS` set, every request with any other non-loopback `Host` gets 403, whatever connection it arrives on.
 
 In http mode the server holds no Graylog credentials: each request carries its own in the `Authorization` header (`Bearer <graylog_api_token>` or `Basic base64(username:password)`), and Graylog enforces that user's permissions. The MCP server only ever returns tool results to the LLM — credentials are never exposed.
 
@@ -192,8 +193,8 @@ When `GRAYLOG_MCP_OAUTH_KEY` is set (http transport only; requires `GRAYLOG_URL`
 - The server is also an OAuth 2.1 authorization server for the resource `<PUBLIC_URL>/mcp`:
   - `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-protected-resource`: protected resource metadata (RFC 9728).
   - `/.well-known/oauth-authorization-server`: server metadata (RFC 8414).
-  - `/oauth/register`: dynamic client registration (RFC 7591). Every client is public (no secret). Redirect URIs, at most 512 characters, must be `https` on `GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS` or `http` on `localhost` or `127.0.0.1` (any port, as Claude Code and Codex use). Other loopback addresses, `[::1]` among them, are refused: the sign-in page's Content Security Policy cannot name them, so the browser would block the return to the client.
-  - `/oauth/authorize`: the sign-in page. PKCE with `S256` is required, and the redirect carries `iss` (RFC 9207).
+  - `/oauth/register`: dynamic client registration (RFC 7591). Every client is public (no secret). Redirect URIs, at most 512 characters, must be `https` on `GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS` or `http` on `localhost`, `127.0.0.1` or `[::1]` (any port, as Claude Code and Codex use). The authorization request and the sign-in check them against the current settings too: removing a host from `GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS` stops clients registered with it at once. Registration and the token endpoint answer browser-based clients from any origin (CORS).
+  - `/oauth/authorize`: the sign-in page. PKCE with `S256` is required, and the return to the client carries `iss` (RFC 9207). After the form the browser goes back to the client through a page that loads the redirect URI (the `Refresh` header, and a link), not through a redirect: browsers apply the sign-in page's Content Security Policy `form-action` to every redirect that follows the form, the client's own included.
   - `/oauth/token`: authorization code and refresh token grants.
 - The sign-in page accepts only a Graylog access token, never a password; the server checks it with Graylog (`GET /api/system/sessions`), which names the user the token belongs to.
 - On `/mcp` (after the [shared token](#shared-token-gate), when set):
@@ -202,12 +203,12 @@ When `GRAYLOG_MCP_OAUTH_KEY` is set (http transport only; requires `GRAYLOG_URL`
   - Without either, HTTP 401 with `WWW-Authenticate: Bearer resource_metadata="<PUBLIC_URL>/.well-known/oauth-protected-resource/mcp"`, which starts the client's sign-in.
   - Other paths get 404.
 - Server credentials (`GRAYLOG_TOKEN`, `GRAYLOG_USERNAME`/`GRAYLOG_PASSWORD`) are ignored with a warning: a service account would answer the requests that must start the sign-in.
-- Access tokens last `GRAYLOG_MCP_OAUTH_ACCESS_TTL`. Refresh tokens are rotated, and a sign-in ends `GRAYLOG_MCP_OAUTH_REFRESH_TTL` after it happened, however often it is refreshed. Each refresh checks the Graylog token again: when Graylog rejects it, the client is asked to connect again; when Graylog is unreachable, the refresh gets HTTP 503 and the sign-in stays.
+- Access tokens last `GRAYLOG_MCP_OAUTH_ACCESS_TTL`. Each refresh issues a new refresh token (the old one stays valid, see below), and a sign-in ends `GRAYLOG_MCP_OAUTH_REFRESH_TTL` after it happened, however often it is refreshed. Each refresh checks the Graylog token again: when Graylog rejects it, the client is asked to connect again; when Graylog is unreachable, the refresh gets HTTP 503 and the sign-in stays.
 - When Graylog rejects the token during a tool call (it was revoked), the tool error says to connect again. Tool errors cannot start a sign-in, so the client asks for it at its next refresh, within `GRAYLOG_MCP_OAUTH_ACCESS_TTL`.
-- The server writes a line per sign-in and per tool call to stderr. The identity is the Graylog user; the client name, which whoever registered the client chose, has a field of its own:
+- The server writes a line per sign-in, with where the request came from, and per tool call to stderr. The identity is the Graylog user; the client name, which whoever registered the client chose, has a field of its own:
 
 ```
-oauth: sign-in graylog_user="jdoe" client="Claude" identity=""
+oauth: sign-in graylog_user="jdoe" client="Claude" identity="" from 10.0.12.7:51234 (X-Forwarded-For "203.0.113.7")
 tool call: identity="jdoe" client="Claude" graylog="oauth" tool="search_logs" arguments={"query":"level:ERROR","range":3600}
 ```
 
@@ -252,7 +253,11 @@ What the stateless design means:
 Set the Access variables too to put the server behind Cloudflare Access and still give each user their own Graylog permissions:
 
 - `/mcp` requires a valid Access token, then the OAuth access token. Claude passes Access with an Access service token: a *Service Auth* policy for that token, and the token in a request header of the connector (Access can read a service token from one header, `read_service_tokens_from_header`, configured through the API).
-- `/oauth/authorize` requires a valid Access token too: users reach the sign-in page through your identity provider (an *Allow* policy). The Access identity is kept with the sign-in and written to the audit log as `identity="<email> as <graylog user>"`, which tells apart people who share a Graylog account.
+- `/oauth/authorize` requires a valid Access token too: users reach the sign-in page through your identity provider (an *Allow* policy). The Access identity is kept with the sign-in and written to the audit log as `identity="<email> as <graylog user>"`, which tells apart people who share a Graylog account. The Access identity of each `/mcp` request, usually the service token, gets a field of its own, `access=`:
+
+  ```
+  tool call: identity="jane@example.com as jdoe" client="Claude" access="service-token:<client ID>" graylog="oauth" tool="search_logs" arguments={"query":"level:ERROR"}
+  ```
 - `/.well-known/*`, `/oauth/register` and `/oauth/token` need no Access token: Claude calls them from its servers. Give these paths a *Bypass* policy in a separate Access application.
 - Turn *Managed OAuth* off on the Access application: OAuth is this server's job.
 - A *Bypass* policy on `/mcp` does not work: Access then sends no token for the server to check.
