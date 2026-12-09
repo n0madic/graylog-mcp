@@ -194,3 +194,56 @@ func TestSearchEmptyResults(t *testing.T) {
 		t.Errorf("expected 0 messages, got %d", len(resp.Messages))
 	}
 }
+
+// CurrentUser checks credentials against GET /api/system/sessions, which
+// Graylog answers 200 with is_valid=false for credentials it rejects.
+func TestCurrentUser(t *testing.T) {
+	tests := []struct {
+		name         string
+		status       int
+		body         string
+		wantUser     string
+		wantRejected bool
+		wantErr      bool
+	}{
+		// What Graylog 5.2 answers to an accepted token: is_valid only says
+		// whether a session exists, and token requests get none.
+		{name: "token accepted, no session", status: http.StatusOK, body: `{"is_valid":false,"session_id":null,"username":"jdoe"}`, wantUser: "jdoe"},
+		{name: "accepted with a session", status: http.StatusOK, body: `{"is_valid":true,"session_id":"s1","username":"jdoe"}`, wantUser: "jdoe"},
+		{name: "rejected with 200", status: http.StatusOK, body: `{"is_valid":false,"session_id":null,"username":null}`, wantRejected: true, wantErr: true},
+		{name: "valid session without username", status: http.StatusOK, body: `{"is_valid":true,"session_id":null,"username":null}`, wantRejected: true, wantErr: true},
+		{name: "rejected with 401", status: http.StatusUnauthorized, wantRejected: true, wantErr: true},
+		{name: "server error", status: http.StatusInternalServerError, wantErr: true},
+		{name: "not json", status: http.StatusOK, body: `<html>`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotMethod, gotPath, gotUser, gotPass string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotMethod, gotPath = r.Method, r.URL.Path
+				gotUser, gotPass, _ = r.BasicAuth()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tt.status)
+				w.Write([]byte(tt.body)) //nolint:errcheck
+			}))
+			defer srv.Close()
+
+			user, err := NewClient(srv.URL, "graylog-token", "token", false, 5*time.Second).CurrentUser(context.Background())
+			if gotMethod != http.MethodGet || gotPath != "/api/system/sessions" {
+				t.Errorf("request = %s %s, want GET /api/system/sessions", gotMethod, gotPath)
+			}
+			if gotUser != "graylog-token" || gotPass != "token" {
+				t.Errorf("Basic auth = %q:%q, want the token convention", gotUser, gotPass)
+			}
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if rejected := errors.Is(err, ErrInvalidCredentials); rejected != tt.wantRejected {
+				t.Errorf("errors.Is(err, ErrInvalidCredentials) = %v, want %v (err %v)", rejected, tt.wantRejected, err)
+			}
+			if user != tt.wantUser {
+				t.Errorf("user = %q, want %q", user, tt.wantUser)
+			}
+		})
+	}
+}

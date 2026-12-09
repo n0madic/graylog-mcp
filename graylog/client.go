@@ -23,6 +23,10 @@ const maxResponseBodySize = 10 << 20
 // Callers add the hint that fits their parameters.
 var ErrResponseTooLarge = errors.New("response from Graylog is too large")
 
+// ErrInvalidCredentials is returned by CurrentUser when Graylog rejects the
+// client's credentials.
+var ErrInvalidCredentials = errors.New("credentials rejected by Graylog")
+
 // DefaultRelativeRange is the relative search range in seconds used when a
 // search sets neither a range nor from/to.
 const DefaultRelativeRange = 300
@@ -325,6 +329,32 @@ func (c *Client) Search(ctx context.Context, params SearchParams) (*SearchRespon
 		Messages:     messages,
 		TotalResults: searchTypeResult.TotalResults,
 	}, nil
+}
+
+// CurrentUser returns the name of the Graylog user the client's credentials
+// belong to. Graylog names the user only for credentials it accepted, and
+// answers others with 200 without a username or with 401: both give an error
+// wrapping ErrInvalidCredentials. is_valid is not checked: it says whether a
+// session exists, and the check creates none for token or password
+// credentials, so an accepted token gets is_valid=false.
+func (c *Client) CurrentUser(ctx context.Context) (string, error) {
+	data, err := c.doGet(ctx, "/api/system/sessions", nil)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized {
+			return "", fmt.Errorf("%w: %w", ErrInvalidCredentials, err)
+		}
+		return "", err
+	}
+
+	var resp SessionValidation
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return "", fmt.Errorf("parsing session response: %w", err)
+	}
+	if resp.Username == "" {
+		return "", ErrInvalidCredentials
+	}
+	return resp.Username, nil
 }
 
 func (c *Client) GetStreams(ctx context.Context) (*StreamsResponse, error) {

@@ -42,14 +42,20 @@ Verify changes compile with `go build ./...`, pass `go vet ./...`, and `go test 
 ## Project structure
 
 ```
-main.go                      Entry point: newApp().Run; runServer (stdio or Streamable HTTP: authMiddleware, httpBaseClient, SSRF validation), newStaticClient
-access_mode.go               HTTP behind Cloudflare Access: accessMiddleware (Access JWT -> client from X-Graylog-Token, else optional service account; caller identity in context), auditToolCall hook
+main.go                      Entry point: newApp().Run; runServer (stdio or Streamable HTTP: newMCPHTTPServer, authMiddleware, httpBaseClient, SSRF validation), newStaticClient
+access_mode.go               HTTP behind Cloudflare Access: requireAccess (Access JWT -> identity in context), accessMiddleware (client from X-Graylog-Token, else optional service account), auditToolCall hook
+oauth_mode.go                newHTTPHandler (picks the http handler per mode), gateMiddleware (X-Auth-Token), OAuth mode: newOAuthHandler/oauthMux (routes /mcp, OAuth endpoints, RFC 9728 metadata), oauthMiddleware (access token -> client with the sealed Graylog token, X-Graylog-Token fallback, 401 with resource_metadata), oauthIdentity; logRejection (in access_mode.go) writes the gate's and Access's refusal lines
+oauth/
+  seal.go                    Sealer: AES-256-GCM sealing of JSON values with expiry, at most maxSealedSize (4096) encoded; issuer and purpose (client, request, code, access, refresh) are the AEAD additional data
+  redirect.go                validRedirectURI (https on allowed hosts, http on localhost/127.0.0.1 only: CSP form-action cannot name [::1] or other IPs), matchRedirectURI (loopback port-agnostic, RFC 8252), verifyPKCE/validCodeChallenge (S256 only), cleanClientName
+  server.go                  Stateless authorization server: metadata (RFC 8414), registration (RFC 7591, sealed client IDs), authorize + sign-in form (Graylog token checked via CurrentUser), token (code + PKCE, rotating refresh with an absolute sign-in end, Graylog re-check), VerifyAccessToken, WithIdentity
+  page.go                    Sign-in page template (html/template) and its security headers (CSP form-action includes the client's redirect origin)
 access/access.go             Verifier for Access application tokens (Cf-Access-Jwt-Assertion): go-oidc RS256 against <team>/cdn-cgi/access/certs, iss, aud, exp, nbf; returns email or service-token:<client ID>; ErrKeysUnavailable when the keys cannot be fetched (keySet wrapper)
 cli.go                       Command line (urfave/cli v3): root command runs the server, one subcommand per tool (toolCommand, flags from the tool's InputSchema)
 config/config.go             Global flags with env var sources (Flags), Load(cmd, oneShot) validation
 graylog/
   types.go                   API types: SearchParams, Message (custom JSON), Stream, Field, APIError, Scripting API types
-  client.go                  HTTP client: Basic Auth, search (Views API), aggregate (Scripting API), streams, fields, message
+  client.go                  HTTP client: Basic Auth, search (Views API), aggregate (Scripting API), streams, fields, message, CurrentUser (token check)
 dedup/dedup.go               SHA256-based log deduplication, custom MarshalJSON (omits _id), CapMessageIDs
 tools/
   helpers.go                 toolSuccess/toolSuccessJSON/toolError response builders, param extraction, pagination (setPagination, pageGroups), MaxGraylogCallsPerTool, withSizeHint
@@ -81,10 +87,15 @@ HTTP transport (`GRAYLOG_MCP_TRANSPORT=http`):
 main.go
   httpBaseClient(cfg)     shared transport: plain client if GRAYLOG_URL set, SSRF-safe dialer otherwise
   tools.RegisterAll()     handlers fetch the per-request client via clientFromContext
-  authMiddleware()        resolve Graylog URL + Authorization header -> per-request client in context
-                          (behind Cloudflare Access, GRAYLOG_MCP_ACCESS_*: accessMiddleware verifies the Access JWT
-                          instead and injects a client for the caller's X-Graylog-Token, or the service-account client
-                          when the header is absent and server credentials are set; auditToolCall logs each call)
+  newHTTPHandler()        picks the handler per mode:
+    gateMiddleware()      GRAYLOG_MCP_AUTH_TOKENS: X-Auth-Token checked first on /mcp (every path without OAuth), 403 otherwise
+    authMiddleware()      plain: resolve Graylog URL + Authorization header -> per-request client in context
+    accessMiddleware()    GRAYLOG_MCP_ACCESS_*: requireAccess verifies the Access JWT, then a client for the caller's
+                          X-Graylog-Token, or the service-account client when the header is absent and server credentials are set
+    oauthMux()            GRAYLOG_MCP_OAUTH_KEY: /mcp -> gate -> requireAccess (if Access) -> oauthMiddleware;
+                          /oauth/*, /.well-known/oauth-authorization-server -> oauth.Server (Access on /oauth/authorize only);
+                          /.well-known/oauth-protected-resource[/mcp] -> mcp-go NewProtectedResourceMetadataHandler; other paths 404
+  auditToolCall           hook in Access and OAuth modes: one stderr line per tool call
   newMCPHTTPServer()      NewStreamableHTTPServer: stateless, endpoint /mcp, body bound maxRequestBodySize,
                           no TLS (expects a TLS-terminating proxy); serves the legacy handshake-free protocol
                           and 2026-07-28 from the same endpoint
@@ -240,8 +251,14 @@ Follow the pattern of existing tools — each file is self-contained with tool d
 | `GRAYLOG_MCP_HTTP_BIND` | `--bind` | no | 0.0.0.0:8090 | HTTP listen address (http transport only) |
 | `GRAYLOG_MCP_ACCESS_TEAM_DOMAIN` | `--access-team-domain` | no | — | Cloudflare Access team domain `https://<team>.cloudflareaccess.com` (http transport only; with the AUD tag it turns on Access mode) |
 | `GRAYLOG_MCP_ACCESS_AUD` | `--access-aud` | with the team domain | — | Application Audience (AUD) tag of the Access application in front of the server |
+| `GRAYLOG_MCP_AUTH_TOKENS` | `--auth-tokens` | no | — | Secret. Comma-separated shared tokens (16+ characters each); every `/mcp` request must send one in `X-Auth-Token` (http transport only) |
+| `GRAYLOG_MCP_OAUTH_KEY` | `--oauth-key` | no | — | Secret. Base64 of 32 random bytes; turns on the built-in OAuth server (http transport only) |
+| `GRAYLOG_MCP_PUBLIC_URL` | `--public-url` | with the OAuth key | — | Origin clients reach the server at (https; http only for loopback): issuer, resource `<url>/mcp` |
+| `GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS` | `--oauth-redirect-hosts` | no | claude.ai,claude.com | https hosts OAuth clients may redirect to; http on localhost and 127.0.0.1 is always allowed |
+| `GRAYLOG_MCP_OAUTH_ACCESS_TTL` | `--oauth-access-ttl` | no | 1h | Access token lifetime |
+| `GRAYLOG_MCP_OAUTH_REFRESH_TTL` | `--oauth-refresh-ttl` | no | 720h | Sign-in lifetime, counted from the sign-in; refreshing does not extend it |
 
-Flags are declared in `config.Flags()` with `cli.EnvVars` sources. CLI flags override env vars. Both `-url` and `--url` work. An empty env var means "not set": urfave/cli reads it as an empty string, so `Load` restores the `transport`/`bind` defaults. `--password`/`--token` are the exception: they have no `Sources`, `Load` reads `GRAYLOG_PASSWORD`/`GRAYLOG_TOKEN` itself when the flag is not set (`secret`), so a set flag always came from the command line and gets the process-listing warning (urfave/cli does not expose a value's source; comparing with the env var missed `--token "$GRAYLOG_TOKEN"`). `Load` writes warnings to the root command's `ErrWriter`.
+Flags are declared in `config.Flags()` with `cli.EnvVars` sources. CLI flags override env vars. Both `-url` and `--url` work. An empty env var means "not set": urfave/cli reads it as an empty string, so `Load` restores the `transport`/`bind` defaults. The secret flags `--password`/`--token`/`--auth-tokens`/`--oauth-key` are the exception: they have no `Sources`, `Load` reads their env vars itself when the flag is not set (`secret`), so a set flag always came from the command line and gets the process-listing warning (urfave/cli does not expose a value's source; comparing with the env var missed `--token "$GRAYLOG_TOKEN"`). `Load` writes warnings to the root command's `ErrWriter`.
 
 ### Authentication modes
 
@@ -252,9 +269,13 @@ Two mutually exclusive authentication methods are supported:
 
 If a token is provided, it takes precedence. At least one method must be configured or the server exits immediately.
 
-In http mode without Cloudflare Access, server-side credentials are ignored (a warning is printed at startup); each request sends `Authorization: Bearer <token>` or `Authorization: Basic base64(user:pass)`.
+In plain http mode (no Cloudflare Access, no OAuth), server-side credentials are ignored (a warning is printed at startup); each request sends `Authorization: Bearer <token>` or `Authorization: Basic base64(user:pass)`.
 
-Behind Cloudflare Access (`GRAYLOG_MCP_ACCESS_*`, `newAccessHandler`): `GRAYLOG_URL` is required and validated once at startup, every request needs a valid `Cf-Access-Jwt-Assertion` (401 otherwise; 503 when the signing keys cannot be fetched, `access.ErrKeysUnavailable`, since an MCP client answers 401 by signing in again), `Authorization` is ignored. Graylog is called with the caller's `X-Graylog-Token` or, without the header, with server-side credentials as an optional service account. Missing token without a service account → 403 (an MCP client answers 401 by signing in again), blank `X-Graylog-Token` → 400 (never the service account). The caller's client gets `graylogTokenRejectedHint`, so Graylog's bare 401 to an expired/revoked token says which credentials failed. `auditToolCall` writes one stderr line per tool call: identity, `graylog=user-token|service-account`, tool, arguments cut at `maxAuditArgumentsSize`.
+Behind Cloudflare Access (`GRAYLOG_MCP_ACCESS_*`, `newAccessHandler`): `GRAYLOG_URL` is required and validated once at startup, every request needs a valid `Cf-Access-Jwt-Assertion` (401 otherwise; 503 when the signing keys cannot be fetched, `access.ErrKeysUnavailable`, since an MCP client answers 401 by signing in again), `Authorization` is ignored. Graylog is called with the caller's `X-Graylog-Token` or, without the header, with server-side credentials as an optional service account. Missing token without a service account → 403 (an MCP client answers 401 by signing in again), blank `X-Graylog-Token` → 400 (never the service account). The caller's client gets `graylogTokenRejectedHint`, so Graylog's bare 401 to an expired/revoked token says which credentials failed. `auditToolCall` writes one stderr line per tool call: identity, with OAuth `client=` (the registered client name), `graylog=user-token|service-account|oauth`, tool, arguments cut at `maxAuditArgumentsSize`. Every caller-supplied value in a log line is `%q`-quoted or JSON-encoded, the request path in `logRejection` included (Go decodes `%0A` in `r.URL.Path`), so a caller cannot add lines to the log.
+
+Gate token (`GRAYLOG_MCP_AUTH_TOKENS`, `gateMiddleware`): independent of the other modes and off by default. It is the first check on `/mcp` (on every path without OAuth, where every path reaches MCP); missing or wrong `X-Auth-Token` → 403, not 401, since an MCP client answers 401 by signing in again. Values are compared as SHA-256 hashes with `subtle.ConstantTimeCompare`. Without OAuth the OAuth endpoints do not exist; with OAuth they never require it (browsers and Claude's servers do not send it).
+
+OAuth mode (`GRAYLOG_MCP_OAUTH_KEY`, `newOAuthHandler`): `GRAYLOG_URL` and `GRAYLOG_MCP_PUBLIC_URL` are required; server credentials are cleared with a warning (a service account would answer requests that must get 401 to start the sign-in). The `oauth` package keeps no state: client IDs, the sign-in form's request, codes (60 s), access tokens (`OAUTH_ACCESS_TTL`) and refresh tokens (until `AuthTime + OAUTH_REFRESH_TTL`, rotated, never extended) are JSON sealed with AES-256-GCM, so any replica opens them. The issuer is part of the additional data, so another installation with the same key does not open them. `Seal` refuses a result over `maxSealedSize` (`errTooLarge`: registration 400 `invalid_client_metadata`, authorize `invalid_request`); `maxRedirectURILength` (512), `maxStateLength` and `maxGraylogTokenLength` keep the sign-in form and the code under it, and JSON is sealed without HTML escaping, which would inflate `&<>` sixfold. The sign-in page accepts only a Graylog access token, checked with `GET /api/system/sessions` (`graylog.Client.CurrentUser`); no passwords. A rejected token gets the form again with 400 (not 401, which must carry `WWW-Authenticate`), Graylog unreachable 502. The token endpoint answers a foreign `resource` with `invalid_target`, like authorize. Each refresh re-checks the token: `ErrInvalidCredentials` → `invalid_grant` (the client asks the user to connect again), other errors → 503 `temporarily_unavailable`. On `/mcp`, `oauthMiddleware` takes `Authorization: Bearer <access token>` (invalid → 401 `error="invalid_token"`), else `X-Graylog-Token`, else 401 with `WWW-Authenticate: Bearer resource_metadata="<PUBLIC_URL>/.well-known/oauth-protected-resource/mcp"`. The client from an access token gets `oauthTokenRejectedHint`. CIMD (client ID metadata documents) is not advertised, so Claude, Claude Code and Codex fall back to dynamic registration and the server never fetches URLs from clients. OAuth and Access combine: Access is required on `/mcp` and `/oauth/authorize` (its identity goes into the grant and the audit identity `"<email> as <user>"`; the registered client name goes into a separate `client=` field of the audit line, since the registrant chose it), not on the metadata, `/oauth/register` or `/oauth/token`, which Claude calls from its servers.
 
 ### HTTP mode target URL & SSRF
 
@@ -265,7 +286,7 @@ Two mutually exclusive modes, decided by whether `GRAYLOG_URL` is set:
 
 `isPrivateOrSpecialIP` combines the `net.IP` predicates with `blockedNets` (0.0.0.0/8, CGNAT, 192.0.0.0/24, 198.18.0.0/15, 240.0.0.0/4, local-use NAT64 64:ff9b:1::/48). Well-known NAT64 addresses (64:ff9b::/96) are judged by their embedded IPv4 address.
 
-Other HTTP server limits: request bodies are capped at `maxRequestBodySize` (1 MiB) because any bearer token passes the middleware. mcp-go enforces it via `WithMaxRequestBodyBytes` and answers 413 to a body whose `Content-Length` is larger; `authMiddleware` and `accessMiddleware` also wrap the body in `http.MaxBytesReader` for bodies sent without a length (mcp-go then answers 400 parse error); `WriteTimeout` is `httpWriteTimeout(cfg.Timeout)` (`tools.MaxGraylogCallsPerTool` sequential Graylog calls + margin) so the slowest tool call can finish. It is always positive — it also stops clients that never read responses from holding connections — so `config.Load` rejects a non-positive `GRAYLOG_TIMEOUT` in http transport.
+Other HTTP server limits: request bodies are capped at `maxRequestBodySize` (1 MiB) because any bearer token passes the middleware. mcp-go enforces it via `WithMaxRequestBodyBytes` and answers 413 to a body whose `Content-Length` is larger; `authMiddleware`, `requireAccess` and `oauthMiddleware` also wrap the body in `http.MaxBytesReader` for bodies sent without a length (mcp-go then answers 400 parse error), and the OAuth endpoints cap theirs at 64 KiB (`oauth.maxBodySize`); `WriteTimeout` is `httpWriteTimeout(cfg.Timeout)` (`tools.MaxGraylogCallsPerTool` sequential Graylog calls + margin) so the slowest tool call can finish. It is always positive — it also stops clients that never read responses from holding connections — so `config.Load` rejects a non-positive `GRAYLOG_TIMEOUT` in http transport.
 
 Don't reintroduce "header overrides server URL" — mixing a trusted URL with untrusted overrides on one transport is what broke internal Graylog access (SSRF dialer blocked the trusted private URL).
 
@@ -278,6 +299,7 @@ Don't reintroduce "header overrides server URL" — mixing a trusted URL with un
 | GET | `/api/streams` | list_streams |
 | GET | `/api/system/fields` | list_fields |
 | GET | `/api/messages/{index}/{messageId}` | get_log_context |
+| GET | `/api/system/sessions` | OAuth sign-in and refresh (`CurrentUser`): `{"is_valid", "session_id", "username"}`. Accepted credentials → `username` set; rejected → 200 without `username` (or 401). `is_valid` only says whether a session exists: token auth creates none, so an accepted token gets `is_valid=false` (Graylog 5.2 `SessionsResource.validateSession`, `authenticatedWithNoSession`) |
 
 All requests include: `Accept: application/json`, `X-Requested-By: XMLHttpRequest`, Basic Auth header.
 
@@ -290,6 +312,8 @@ All requests include: `Accept: application/json`, `X-Requested-By: XMLHttpReques
 - `get_log_context` uses epoch boundaries (`1970-01-01` / `2099-12-31`) for before/after searches and filters out the target message by ID; optional `stream_id` restricts context to a specific stream. A target without a timestamp is a tool error: an empty `from`/`to` would make `client.Search` fall back to a relative range
 - `/api/messages/{index}/{id}` returns `{"message": {"fields": {actual data including _id}, ...metadata...}, "index": "..."}` — real message fields are nested inside `message.fields`, not at the top level; `GetMessage` extracts and re-unmarshals them into `Message`
 - Token auth uses Basic Auth with `token_value` as username and literal `"token"` as password — this is a Graylog convention, not a custom scheme
+- The sign-in page's CSP `form-action` must allow the client's redirect origin, not only `'self'`: Chrome applies `form-action` to the redirect that answers the form, so `'self'` alone breaks the return to the client
+- An OAuth access token is only as fresh as its last refresh: a Graylog token revoked mid-hour fails tool calls (with `oauthTokenRejectedHint`) until the next refresh ends the sign-in; tool errors are HTTP 200, so they cannot trigger the client's sign-in
 - If both `GRAYLOG_TOKEN` and `GRAYLOG_USERNAME`/`GRAYLOG_PASSWORD` are set, token takes precedence
 - `DedupResult.Message` is `graylog.Message` internally but `MarshalJSON` omits `_id` — don't rely on `_id` in serialized dedup output
 - `ToFilteredMap(fieldList)` always includes core fields (`_id`, `timestamp`, `source`, `message`) regardless of `fieldList` — extra fields are filtered; this makes non-dedup field filtering consistent with the dedup path

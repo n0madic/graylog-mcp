@@ -3,6 +3,8 @@ package config_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -24,6 +26,12 @@ var graylogEnvVars = []string{
 	"GRAYLOG_MCP_HTTP_BIND",
 	"GRAYLOG_MCP_ACCESS_TEAM_DOMAIN",
 	"GRAYLOG_MCP_ACCESS_AUD",
+	"GRAYLOG_MCP_AUTH_TOKENS",
+	"GRAYLOG_MCP_OAUTH_KEY",
+	"GRAYLOG_MCP_PUBLIC_URL",
+	"GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS",
+	"GRAYLOG_MCP_OAUTH_ACCESS_TTL",
+	"GRAYLOG_MCP_OAUTH_REFRESH_TTL",
 }
 
 // clearGraylogEnv unsets every configuration env var for the test, so the
@@ -387,5 +395,290 @@ func TestLoad_AccessIgnoredOutsideHTTP(t *testing.T) {
 				t.Errorf("missing warning, got: %q", warnings)
 			}
 		})
+	}
+}
+
+const (
+	testGateToken  = "gate-token-0123456789"
+	testGateToken2 = "gate-token-abcdefghij"
+)
+
+// testOAuthKey is a valid GRAYLOG_MCP_OAUTH_KEY value: 32 bytes, base64.
+var testOAuthKey = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+
+// setOAuthHTTPEnv sets a valid http server with the built-in OAuth server.
+func setOAuthHTTPEnv(t *testing.T) {
+	t.Helper()
+	clearGraylogEnv(t)
+	t.Setenv("GRAYLOG_MCP_TRANSPORT", "http")
+	t.Setenv("GRAYLOG_URL", "https://graylog.example.com")
+	t.Setenv("GRAYLOG_MCP_OAUTH_KEY", testOAuthKey)
+	t.Setenv("GRAYLOG_MCP_PUBLIC_URL", "https://graylog-mcp.example.com/")
+}
+
+// The gate token and OAuth are off unless configured, so existing deployments
+// keep their behavior.
+func TestLoad_GateAndOAuthOffByDefault(t *testing.T) {
+	for name, setup := range map[string]func(*testing.T){
+		"plain http": func(t *testing.T) { clearGraylogEnv(t); t.Setenv("GRAYLOG_MCP_TRANSPORT", "http") },
+		"access":     setAccessHTTPEnv,
+	} {
+		t.Run(name, func(t *testing.T) {
+			setup(t)
+			cfg, err := load(t, false)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.AuthTokens != nil || cfg.OAuthAuth() {
+				t.Errorf("AuthTokens = %q, OAuthAuth() = %v, want neither", cfg.AuthTokens, cfg.OAuthAuth())
+			}
+		})
+	}
+}
+
+func TestLoad_AuthTokens(t *testing.T) {
+	for name, setup := range map[string]func(*testing.T){
+		"plain http": func(t *testing.T) { clearGraylogEnv(t); t.Setenv("GRAYLOG_MCP_TRANSPORT", "http") },
+		"access":     setAccessHTTPEnv,
+		"oauth":      setOAuthHTTPEnv,
+	} {
+		t.Run(name, func(t *testing.T) {
+			setup(t)
+			t.Setenv("GRAYLOG_MCP_AUTH_TOKENS", " "+testGateToken+" , "+testGateToken2+" ")
+			cfg, err := load(t, false)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if want := []string{testGateToken, testGateToken2}; !slices.Equal(cfg.AuthTokens, want) {
+				t.Errorf("AuthTokens = %q, want %q", cfg.AuthTokens, want)
+			}
+		})
+	}
+}
+
+func TestLoad_AuthTokensRejects(t *testing.T) {
+	for name, value := range map[string]string{
+		"empty entry": testGateToken + ",,",
+		"blank entry": testGateToken + ", ",
+		"short token": "short",
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearGraylogEnv(t)
+			t.Setenv("GRAYLOG_MCP_TRANSPORT", "http")
+			t.Setenv("GRAYLOG_MCP_AUTH_TOKENS", value)
+			_, err := load(t, false)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if strings.Contains(err.Error(), testGateToken) {
+				t.Errorf("error reveals a token: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoad_OAuth(t *testing.T) {
+	setOAuthHTTPEnv(t)
+	cfg, err := load(t, false)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.OAuthAuth() || cfg.AccessAuth() {
+		t.Errorf("OAuthAuth() = %v, AccessAuth() = %v, want true, false", cfg.OAuthAuth(), cfg.AccessAuth())
+	}
+	if !bytes.Equal(cfg.OAuthKey, bytes.Repeat([]byte{7}, 32)) {
+		t.Errorf("OAuthKey = %x, want the decoded key", cfg.OAuthKey)
+	}
+	if cfg.PublicURL != "https://graylog-mcp.example.com" {
+		t.Errorf("PublicURL = %q, want it without the trailing slash", cfg.PublicURL)
+	}
+	if want := []string{"claude.ai", "claude.com"}; !slices.Equal(cfg.OAuthRedirectHosts, want) {
+		t.Errorf("OAuthRedirectHosts = %q, want %q", cfg.OAuthRedirectHosts, want)
+	}
+	if cfg.OAuthAccessTTL != time.Hour || cfg.OAuthRefreshTTL != 720*time.Hour {
+		t.Errorf("TTLs = %s, %s, want 1h, 720h", cfg.OAuthAccessTTL, cfg.OAuthRefreshTTL)
+	}
+}
+
+func TestLoad_OAuthSettings(t *testing.T) {
+	setOAuthHTTPEnv(t)
+	t.Setenv("GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS", " Claude.AI , chatgpt.com ")
+	t.Setenv("GRAYLOG_MCP_OAUTH_ACCESS_TTL", "15m")
+	t.Setenv("GRAYLOG_MCP_OAUTH_REFRESH_TTL", "24h")
+	cfg, err := load(t, false)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if want := []string{"claude.ai", "chatgpt.com"}; !slices.Equal(cfg.OAuthRedirectHosts, want) {
+		t.Errorf("OAuthRedirectHosts = %q, want %q", cfg.OAuthRedirectHosts, want)
+	}
+	if cfg.OAuthAccessTTL != 15*time.Minute || cfg.OAuthRefreshTTL != 24*time.Hour {
+		t.Errorf("TTLs = %s, %s, want 15m, 24h", cfg.OAuthAccessTTL, cfg.OAuthRefreshTTL)
+	}
+}
+
+// Empty env vars mean "not set": the defaults apply.
+func TestLoad_OAuthEmptyEnvKeepsDefaults(t *testing.T) {
+	setOAuthHTTPEnv(t)
+	t.Setenv("GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS", "")
+	t.Setenv("GRAYLOG_MCP_OAUTH_ACCESS_TTL", "")
+	t.Setenv("GRAYLOG_MCP_OAUTH_REFRESH_TTL", "")
+	cfg, err := load(t, false)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.OAuthRedirectHosts) != 2 || cfg.OAuthAccessTTL != time.Hour || cfg.OAuthRefreshTTL != 720*time.Hour {
+		t.Errorf("hosts %q, TTLs %s, %s: want the defaults", cfg.OAuthRedirectHosts, cfg.OAuthAccessTTL, cfg.OAuthRefreshTTL)
+	}
+}
+
+// Plain http public URLs are only for a server on the developer's machine.
+func TestLoad_OAuthLocalhostPublicURL(t *testing.T) {
+	for _, u := range []string{"http://localhost:8090", "http://127.0.0.1:8090", "http://[::1]:8090"} {
+		setOAuthHTTPEnv(t)
+		t.Setenv("GRAYLOG_MCP_PUBLIC_URL", u)
+		if _, err := load(t, false); err != nil {
+			t.Errorf("GRAYLOG_MCP_PUBLIC_URL=%s: %v", u, err)
+		}
+	}
+}
+
+func TestLoad_OAuthRejects(t *testing.T) {
+	tests := map[string]map[string]string{
+		"key not base64":            {"GRAYLOG_MCP_OAUTH_KEY": "not base64!"},
+		"key too short":             {"GRAYLOG_MCP_OAUTH_KEY": base64.StdEncoding.EncodeToString(make([]byte, 16))},
+		"no public url":             {"GRAYLOG_MCP_PUBLIC_URL": ""},
+		"plain http public url":     {"GRAYLOG_MCP_PUBLIC_URL": "http://graylog-mcp.example.com"},
+		"public url with path":      {"GRAYLOG_MCP_PUBLIC_URL": "https://graylog-mcp.example.com/mcp"},
+		"public url with query":     {"GRAYLOG_MCP_PUBLIC_URL": "https://graylog-mcp.example.com?x=1"},
+		"public url with userinfo":  {"GRAYLOG_MCP_PUBLIC_URL": "https://user@graylog-mcp.example.com"},
+		"public url without host":   {"GRAYLOG_MCP_PUBLIC_URL": "https://"},
+		"no graylog url":            {"GRAYLOG_URL": ""},
+		"zero access ttl":           {"GRAYLOG_MCP_OAUTH_ACCESS_TTL": "0s"},
+		"negative refresh ttl":      {"GRAYLOG_MCP_OAUTH_REFRESH_TTL": "-1h"},
+		"redirect host with scheme": {"GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS": "https://claude.ai"},
+		"redirect host with port":   {"GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS": "claude.ai:443"},
+		"empty redirect host":       {"GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS": "claude.ai,,claude.com"},
+	}
+	for name, env := range tests {
+		t.Run(name, func(t *testing.T) {
+			setOAuthHTTPEnv(t)
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if _, err := load(t, false); err == nil {
+				t.Error("expected an error")
+			}
+		})
+	}
+}
+
+// OAuth and Cloudflare Access work together: Access guards the endpoints,
+// OAuth tells which Graylog user calls.
+func TestLoad_OAuthWithAccess(t *testing.T) {
+	setAccessHTTPEnv(t)
+	t.Setenv("GRAYLOG_MCP_OAUTH_KEY", testOAuthKey)
+	t.Setenv("GRAYLOG_MCP_PUBLIC_URL", "https://graylog-mcp.example.com")
+	cfg, err := load(t, false)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.OAuthAuth() || !cfg.AccessAuth() {
+		t.Errorf("OAuthAuth() = %v, AccessAuth() = %v, want both", cfg.OAuthAuth(), cfg.AccessAuth())
+	}
+}
+
+// With OAuth every caller signs in with their own Graylog token: a service
+// account would answer requests that should get 401 and trigger the sign-in.
+func TestLoad_OAuthIgnoresServerCredentials(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"token":                 {"GRAYLOG_TOKEN": "service-token"},
+		"username and password": {"GRAYLOG_USERNAME": "svc", "GRAYLOG_PASSWORD": "secret"},
+		"username only":         {"GRAYLOG_USERNAME": "svc"},
+	} {
+		for _, access := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/access=%v", name, access), func(t *testing.T) {
+				setOAuthHTTPEnv(t)
+				if access {
+					t.Setenv("GRAYLOG_MCP_ACCESS_TEAM_DOMAIN", "https://team.cloudflareaccess.com")
+					t.Setenv("GRAYLOG_MCP_ACCESS_AUD", "aud-tag")
+				}
+				for k, v := range env {
+					t.Setenv(k, v)
+				}
+				cfg, warnings, err := loadWithWarnings(t, false)
+				if err != nil {
+					t.Fatalf("Load: %v", err)
+				}
+				if cfg.Token != "" || cfg.Username != "" || cfg.Password != "" {
+					t.Errorf("server credentials kept: %+v", cfg)
+				}
+				if !strings.Contains(warnings, "ignored with OAuth") {
+					t.Errorf("missing warning, got: %q", warnings)
+				}
+			})
+		}
+	}
+}
+
+func TestLoad_PublicURLIgnoredWithoutOAuthKey(t *testing.T) {
+	setOAuthHTTPEnv(t)
+	t.Setenv("GRAYLOG_MCP_OAUTH_KEY", "")
+	cfg, warnings, err := loadWithWarnings(t, false)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.OAuthAuth() || cfg.PublicURL != "" {
+		t.Errorf("OAuthAuth() = %v, PublicURL = %q, want neither", cfg.OAuthAuth(), cfg.PublicURL)
+	}
+	if !strings.Contains(warnings, "GRAYLOG_MCP_PUBLIC_URL is ignored") {
+		t.Errorf("missing warning, got: %q", warnings)
+	}
+}
+
+// The gate token and OAuth only apply to the http server; stdio and one-shot
+// calls warn, even about values that would not validate.
+func TestLoad_GateAndOAuthIgnoredOutsideHTTP(t *testing.T) {
+	for name, oneShot := range map[string]bool{"stdio": false, "one-shot": true} {
+		t.Run(name, func(t *testing.T) {
+			clearGraylogEnv(t)
+			t.Setenv("GRAYLOG_URL", "https://graylog.example.com")
+			t.Setenv("GRAYLOG_TOKEN", "mytoken")
+			t.Setenv("GRAYLOG_MCP_AUTH_TOKENS", "short")
+			t.Setenv("GRAYLOG_MCP_OAUTH_KEY", "not base64!")
+			t.Setenv("GRAYLOG_MCP_PUBLIC_URL", "https://graylog-mcp.example.com")
+			cfg, warnings, err := loadWithWarnings(t, oneShot)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.AuthTokens != nil || cfg.OAuthAuth() || cfg.PublicURL != "" {
+				t.Errorf("settings kept outside the http server: %+v", cfg)
+			}
+			if !strings.Contains(warnings, "ignored outside the http server") {
+				t.Errorf("missing warning, got: %q", warnings)
+			}
+			if cfg.Token != "mytoken" {
+				t.Error("the static client lost its token")
+			}
+		})
+	}
+}
+
+// Secrets on the command line show in process listings.
+func TestLoad_GateAndOAuthSecretFlagsWarn(t *testing.T) {
+	clearGraylogEnv(t)
+	cfg, warnings, err := loadWithWarnings(t, false,
+		"--transport", "http", "--url", "https://graylog.example.com",
+		"--auth-tokens", testGateToken, "--oauth-key", testOAuthKey, "--public-url", "https://graylog-mcp.example.com")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.OAuthAuth() || len(cfg.AuthTokens) != 1 {
+		t.Errorf("OAuthAuth() = %v, AuthTokens = %q", cfg.OAuthAuth(), cfg.AuthTokens)
+	}
+	for _, flag := range []string{"--auth-tokens", "--oauth-key"} {
+		if !strings.Contains(warnings, "WARNING: "+flag+" passed via CLI flag") {
+			t.Errorf("missing %s warning; stderr:\n%s", flag, warnings)
+		}
 	}
 }

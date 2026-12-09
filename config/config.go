@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -12,8 +14,14 @@ import (
 )
 
 const (
-	defaultTransport = "stdio"
-	defaultBind      = "0.0.0.0:8090"
+	defaultTransport          = "stdio"
+	defaultBind               = "0.0.0.0:8090"
+	defaultOAuthRedirectHosts = "claude.ai,claude.com"
+
+	// oauthKeySize is the AES-256 key size of GRAYLOG_MCP_OAUTH_KEY.
+	oauthKeySize = 32
+	// minAuthTokenLength keeps a guessable value out of GRAYLOG_MCP_AUTH_TOKENS.
+	minAuthTokenLength = 16
 )
 
 type Config struct {
@@ -32,12 +40,32 @@ type Config struct {
 	// its own credentials (Token or Username/Password), if it has any.
 	AccessTeamDomain string // https://<team>.cloudflareaccess.com
 	AccessAUD        string // Application Audience (AUD) tag of the Access application
+
+	// AuthTokens gate the http server: when set, every /mcp request must carry
+	// one of them in X-Auth-Token before anything else authenticates it.
+	// Several values let the token be rotated without downtime.
+	AuthTokens []string
+
+	// Built-in OAuth authorization server, on when OAuthKey is set: callers sign
+	// in with their own Graylog token and get OAuth tokens that carry it sealed
+	// with OAuthKey. Server credentials are not used.
+	OAuthKey           []byte        // AES-256 key sealing the OAuth tokens
+	PublicURL          string        // origin clients reach the server at: issuer, and resource <PublicURL>/mcp
+	OAuthRedirectHosts []string      // https hosts allowed in redirect URIs; loopback http is always allowed
+	OAuthAccessTTL     time.Duration // lifetime of an access token
+	OAuthRefreshTTL    time.Duration // lifetime of a sign-in, counted from it; refreshing does not extend it
 }
 
 // AccessAuth reports whether the http server authenticates requests with
 // Cloudflare Access instead of per-request Graylog credentials.
 func (c *Config) AccessAuth() bool {
 	return c.AccessTeamDomain != "" && c.AccessAUD != ""
+}
+
+// OAuthAuth reports whether the http server runs the built-in OAuth
+// authorization server.
+func (c *Config) OAuthAuth() bool {
+	return len(c.OAuthKey) > 0
 }
 
 // HasCredentials reports whether startup configuration holds Graylog
@@ -50,8 +78,10 @@ func (c *Config) HasCredentials() bool {
 // secret flag was given on the command line, where it shows in process listings.
 // The help states their env vars as urfave/cli does for the other flags.
 const (
-	passwordEnv = "GRAYLOG_PASSWORD"
-	tokenEnv    = "GRAYLOG_TOKEN"
+	passwordEnv   = "GRAYLOG_PASSWORD"
+	tokenEnv      = "GRAYLOG_TOKEN"
+	authTokensEnv = "GRAYLOG_MCP_AUTH_TOKENS"
+	oauthKeyEnv   = "GRAYLOG_MCP_OAUTH_KEY"
 )
 
 // Flags returns the global flags. Every flag can also be set from its env var;
@@ -68,6 +98,12 @@ func Flags() []cli.Flag {
 		&cli.StringFlag{Name: "bind", Value: defaultBind, Usage: "HTTP listen address (http transport only)", Sources: cli.EnvVars("GRAYLOG_MCP_HTTP_BIND")},
 		&cli.StringFlag{Name: "access-team-domain", Usage: "Cloudflare Access team domain, https://<team>.cloudflareaccess.com (http transport only; requires --access-aud)", Sources: cli.EnvVars("GRAYLOG_MCP_ACCESS_TEAM_DOMAIN")},
 		&cli.StringFlag{Name: "access-aud", Usage: "Application Audience (AUD) tag of the Cloudflare Access application in front of the server (http transport only)", Sources: cli.EnvVars("GRAYLOG_MCP_ACCESS_AUD")},
+		&cli.StringFlag{Name: "auth-tokens", Usage: "Comma-separated shared tokens; every /mcp request must send one in X-Auth-Token (http transport only) [$" + authTokensEnv + "]"},
+		&cli.StringFlag{Name: "oauth-key", Usage: "Base64 32-byte key; turns on the built-in OAuth server, where callers sign in with their own Graylog token (http transport only) [$" + oauthKeyEnv + "]"},
+		&cli.StringFlag{Name: "public-url", Usage: "Origin clients reach the server at, e.g. https://graylog-mcp.example.com (required with --oauth-key)", Sources: cli.EnvVars("GRAYLOG_MCP_PUBLIC_URL")},
+		&cli.StringFlag{Name: "oauth-redirect-hosts", Value: defaultOAuthRedirectHosts, Usage: "Comma-separated https hosts OAuth clients may redirect to; loopback http is always allowed", Sources: cli.EnvVars("GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS")},
+		&cli.DurationFlag{Name: "oauth-access-ttl", Value: time.Hour, Usage: "Lifetime of an OAuth access token", Sources: cli.EnvVars("GRAYLOG_MCP_OAUTH_ACCESS_TTL")},
+		&cli.DurationFlag{Name: "oauth-refresh-ttl", Value: 30 * 24 * time.Hour, Usage: "Lifetime of an OAuth sign-in; refreshing does not extend it", Sources: cli.EnvVars("GRAYLOG_MCP_OAUTH_REFRESH_TTL")},
 	}
 }
 
@@ -88,13 +124,23 @@ func Load(cmd *cli.Command, oneShot bool) (*Config, error) {
 
 		AccessTeamDomain: strings.TrimSuffix(strings.TrimSpace(cmd.String("access-team-domain")), "/"),
 		AccessAUD:        strings.TrimSpace(cmd.String("access-aud")),
+
+		PublicURL:       strings.TrimSuffix(strings.TrimSpace(cmd.String("public-url")), "/"),
+		OAuthAccessTTL:  cmd.Duration("oauth-access-ttl"),
+		OAuthRefreshTTL: cmd.Duration("oauth-refresh-ttl"),
 	}
+	authTokens := strings.TrimSpace(secret(cmd, "auth-tokens", authTokensEnv, warnings))
+	oauthKey := strings.TrimSpace(secret(cmd, "oauth-key", oauthKeyEnv, warnings))
+	redirectHosts := cmd.String("oauth-redirect-hosts")
 	// An empty env var means "not set", but urfave/cli reads it as an empty string.
 	if cfg.Transport == "" {
 		cfg.Transport = defaultTransport
 	}
 	if cfg.Bind == "" {
 		cfg.Bind = defaultBind
+	}
+	if strings.TrimSpace(redirectHosts) == "" {
+		redirectHosts = defaultOAuthRedirectHosts
 	}
 
 	httpServer := !oneShot && cfg.Transport == "http"
@@ -128,6 +174,29 @@ func Load(cmd *cli.Command, oneShot bool) (*Config, error) {
 		cfg.AccessTeamDomain, cfg.AccessAUD = "", ""
 	}
 
+	if !httpServer && (authTokens != "" || oauthKey != "" || cfg.PublicURL != "") {
+		fmt.Fprintf(warnings, "WARNING: X-Auth-Token and OAuth settings are ignored outside the http server.\n")
+		authTokens, oauthKey, cfg.PublicURL = "", "", ""
+	}
+	if authTokens != "" {
+		if err := cfg.parseAuthTokens(authTokens); err != nil {
+			return nil, err
+		}
+	}
+	switch {
+	case oauthKey != "":
+		if err := cfg.parseOAuth(oauthKey, redirectHosts); err != nil {
+			return nil, err
+		}
+		if cfg.Token != "" || cfg.Username != "" || cfg.Password != "" {
+			fmt.Fprintf(warnings, "WARNING: Graylog token or username/password are ignored with OAuth; callers sign in with their own Graylog token.\n")
+			cfg.Token, cfg.Username, cfg.Password = "", "", ""
+		}
+	case cfg.PublicURL != "":
+		fmt.Fprintf(warnings, "WARNING: GRAYLOG_MCP_PUBLIC_URL is ignored without GRAYLOG_MCP_OAUTH_KEY.\n")
+		cfg.PublicURL = ""
+	}
+
 	// Behind Cloudflare Access the http server calls a pinned Graylog URL with
 	// the caller's token or its own credentials; Access tells who calls.
 	if httpServer && (cfg.AccessTeamDomain != "" || cfg.AccessAUD != "") {
@@ -137,9 +206,11 @@ func Load(cmd *cli.Command, oneShot bool) (*Config, error) {
 		return cfg, nil
 	}
 
-	// In http transport, credentials are provided per-request via the Authorization
-	// header and GRAYLOG_URL can be supplied per-request via X-Graylog-URL. The stdio
-	// server and one-shot tool calls build one client from startup configuration.
+	// With OAuth the caller's Graylog token comes sealed in the OAuth token.
+	// Otherwise in http transport, credentials are provided per-request via the
+	// Authorization header and GRAYLOG_URL can be supplied per-request via
+	// X-Graylog-URL. The stdio server and one-shot tool calls build one client
+	// from startup configuration.
 	if httpServer {
 		if cfg.Token != "" || cfg.Username != "" || cfg.Password != "" {
 			fmt.Fprintf(warnings, "WARNING: Graylog token or username/password are ignored in http transport mode; credentials are provided per-request via the Authorization header.\n")
@@ -183,6 +254,67 @@ func (c *Config) validateAccess() error {
 		}
 	}
 	return nil
+}
+
+// parseAuthTokens sets AuthTokens from the comma-separated value of
+// GRAYLOG_MCP_AUTH_TOKENS. Errors never include a token.
+func (c *Config) parseAuthTokens(raw string) error {
+	for i, token := range strings.Split(raw, ",") {
+		token = strings.TrimSpace(token)
+		if len(token) < minAuthTokenLength {
+			return fmt.Errorf("GRAYLOG_MCP_AUTH_TOKENS entry %d is shorter than %d characters", i+1, minAuthTokenLength)
+		}
+		c.AuthTokens = append(c.AuthTokens, token)
+	}
+	return nil
+}
+
+// parseOAuth sets and checks the settings of the built-in OAuth server.
+func (c *Config) parseOAuth(rawKey, redirectHosts string) error {
+	key, err := base64.StdEncoding.DecodeString(rawKey)
+	if err != nil || len(key) != oauthKeySize {
+		return fmt.Errorf("GRAYLOG_MCP_OAUTH_KEY must be %d random bytes in base64, e.g. from openssl rand -base64 %d", oauthKeySize, oauthKeySize)
+	}
+	c.OAuthKey = key
+
+	if err := validatePublicURL(c.PublicURL); err != nil {
+		return err
+	}
+	if c.GraylogURL == "" {
+		return fmt.Errorf("GRAYLOG_URL is required with OAuth")
+	}
+	if c.OAuthAccessTTL <= 0 || c.OAuthRefreshTTL <= 0 {
+		return fmt.Errorf("GRAYLOG_MCP_OAUTH_ACCESS_TTL and GRAYLOG_MCP_OAUTH_REFRESH_TTL must be positive, got %s and %s", c.OAuthAccessTTL, c.OAuthRefreshTTL)
+	}
+	for _, host := range strings.Split(redirectHosts, ",") {
+		host = strings.ToLower(strings.TrimSpace(host))
+		if host == "" || strings.ContainsAny(host, "/:@?# ") {
+			return fmt.Errorf("GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS must list bare host names, e.g. claude.ai,claude.com, got %q", redirectHosts)
+		}
+		c.OAuthRedirectHosts = append(c.OAuthRedirectHosts, host)
+	}
+	return nil
+}
+
+// validatePublicURL checks GRAYLOG_MCP_PUBLIC_URL: an https origin, or an http
+// one on a loopback host for a server on the developer's machine.
+func validatePublicURL(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("GRAYLOG_MCP_PUBLIC_URL is required with OAuth")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("GRAYLOG_MCP_PUBLIC_URL must be an origin like https://graylog-mcp.example.com, got %q", raw)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if host := u.Hostname(); host == "localhost" || net.ParseIP(host).IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("GRAYLOG_MCP_PUBLIC_URL must use https (http only for localhost), got %q", raw)
 }
 
 // validateStaticAuth checks what a client built from startup configuration needs.

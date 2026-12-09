@@ -723,6 +723,10 @@ func TestHTTPModesServeBothProtocolEras(t *testing.T) {
 				graylog.NewClient("", "", "", false, time.Second), newServiceClient())(httpSrv),
 			auth: map[string]string{"Cf-Access-Jwt-Assertion": "good"},
 		},
+		"oauth": {
+			handler: oauthAuthHandler(t, httpSrv),
+			auth:    map[string]string{graylogTokenHeader: "graylog-token", authTokenHeader: "gate-token-0123456789"},
+		},
 	}
 	eras := map[string]struct {
 		body    string

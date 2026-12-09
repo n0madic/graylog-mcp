@@ -163,6 +163,13 @@ type FieldInfo struct {
 	FieldName string `json:"field_name"`
 }
 
+// SessionValidation is the response of GET /api/system/sessions. Username is
+// set when Graylog accepted the credentials; its is_valid field only says
+// whether a session exists, and is left out.
+type SessionValidation struct {
+	Username string `json:"username"`
+}
+
 type APIError struct {
 	StatusCode int
 	Body       string

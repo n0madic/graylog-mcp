@@ -16,6 +16,7 @@ import (
 	"github.com/n0madic/graylog-mcp/access"
 	"github.com/n0madic/graylog-mcp/config"
 	"github.com/n0madic/graylog-mcp/graylog"
+	"github.com/n0madic/graylog-mcp/oauth"
 	"github.com/n0madic/graylog-mcp/tools"
 )
 
@@ -81,9 +82,11 @@ func runServer(cfg *config.Config) error {
 	// 2026-07-28 would hold a subscriptions/listen stream open for nothing.
 	opts := []server.ServerOption{server.WithToolCapabilities(false)}
 	accessMode := cfg.Transport == "http" && cfg.AccessAuth()
-	if accessMode {
+	oauthMode := cfg.Transport == "http" && cfg.OAuthAuth()
+	if accessMode || oauthMode {
 		// Record who called which tool with which Graylog credentials: with the
-		// service account Graylog cannot tell callers apart.
+		// service account or a shared Graylog account Graylog cannot tell
+		// callers apart.
 		hooks := &server.Hooks{}
 		hooks.AddBeforeCallTool(auditToolCall(os.Stderr))
 		opts = append(opts, server.WithHooks(hooks))
@@ -92,23 +95,17 @@ func runServer(cfg *config.Config) error {
 
 	if cfg.Transport == "http" {
 		// HTTP mode: a middleware injects a graylog.Client into the request context
-		// before the MCP server sees the request. Without Cloudflare Access the
+		// before the MCP server sees the request. In plain http mode the
 		// credentials come per request in the Authorization header; behind Access
 		// the middleware verifies the Access token and uses the caller's
-		// X-Graylog-Token or the server's own service account. The LLM only ever
+		// X-Graylog-Token or the server's own service account; with OAuth the
+		// access token carries the caller's Graylog token. The LLM only ever
 		// sees tool results.
 		tools.RegisterAll(s, clientFromContext)
 
-		httpSrv := newMCPHTTPServer(s)
-
-		var handler http.Handler
-		if accessMode {
-			var err error
-			if handler, err = newAccessHandler(cfg, httpSrv); err != nil {
-				return err
-			}
-		} else {
-			handler = authMiddleware(cfg, httpBaseClient(cfg))(httpSrv)
+		handler, err := newHTTPHandler(cfg, newMCPHTTPServer(s))
+		if err != nil {
+			return err
 		}
 
 		fmt.Fprintf(os.Stderr, "Graylog MCP server listening on %s (Streamable HTTP /mcp)\n", cfg.Bind)
@@ -116,9 +113,17 @@ func runServer(cfg *config.Config) error {
 			fmt.Fprintf(os.Stderr, "Graylog URL pinned to %s; X-Graylog-URL header is rejected\n", cfg.GraylogURL)
 		}
 		fmt.Fprintf(os.Stderr, "WARNING: HTTP transport runs without TLS. Credentials and tokens in request headers are transmitted in plaintext. Use a TLS-terminating reverse proxy in production.\n")
+		if len(cfg.AuthTokens) > 0 {
+			fmt.Fprintf(os.Stderr, "%s: MCP requests need one of %d shared tokens\n", authTokenHeader, len(cfg.AuthTokens))
+		}
+		if oauthMode {
+			fmt.Fprintf(os.Stderr, "OAuth: issuer %s; users sign in at %s%s with their own Graylog token\n", cfg.PublicURL, cfg.PublicURL, oauth.AuthorizePath)
+		}
 		if accessMode {
 			fmt.Fprintf(os.Stderr, "Cloudflare Access: requests need a valid %s token from %s\n", access.Header, cfg.AccessTeamDomain)
-			if cfg.HasCredentials() {
+			if oauthMode {
+				fmt.Fprintf(os.Stderr, "Cloudflare Access also guards the OAuth sign-in page %s\n", oauth.AuthorizePath)
+			} else if cfg.HasCredentials() {
 				fmt.Fprintf(os.Stderr, "Graylog is called with the caller's %s, or with the server's own credentials without it\n", graylogTokenHeader)
 			} else {
 				fmt.Fprintf(os.Stderr, "Graylog is called with the caller's %s, which every request must carry\n", graylogTokenHeader)
