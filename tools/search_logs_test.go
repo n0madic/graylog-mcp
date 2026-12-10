@@ -3,8 +3,10 @@ package tools
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -769,5 +771,80 @@ func TestFitTemplateSearchResultReportsNextOffset(t *testing.T) {
 	}
 	if !payload["has_more"].(bool) || payload["next_offset"].(float64) != float64(4+returned) {
 		t.Fatalf("expected has_more=true next_offset=%d, got has_more=%v next_offset=%v", 4+returned, payload["has_more"], payload["next_offset"])
+	}
+}
+
+// Regression: the plain search rebuilt the 'fields' set for every message, so
+// a long field list cost its size times the number of messages.
+func TestExecuteSearchFieldsFilterBuiltOnce(t *testing.T) {
+	messages := make([]testLogMessage, 300)
+	for i := range messages {
+		messages[i] = testLogMessage{ID: fmt.Sprintf("id-%d", i), Source: "svc", Message: "hello", Index: "idx"}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // the long field list is in the request
+		writeViewsSearchResponse(w, len(messages), messages)
+	}))
+	defer server.Close()
+
+	names := make([]string, 20000)
+	for i := range names {
+		names[i] = fmt.Sprintf("field_%d", i)
+	}
+	client := graylog.NewClient(server.URL, "token", "token", false, 2*time.Second)
+
+	var result *mcp.CallToolResult
+	var err error
+	allocated := allocatedBytes(func() {
+		result, err = executeSearch(context.Background(), client, graylog.SearchParams{
+			Query:  "*",
+			Limit:  len(messages),
+			Fields: strings.Join(names, ","),
+		}, false, false, 50000)
+	})
+	if err != nil {
+		t.Fatalf("executeSearch returned error: %v", err)
+	}
+	if result.IsError {
+		t.Fatalf("executeSearch returned tool error: %+v", result.Content)
+	}
+	if allocated > 32<<20 {
+		t.Fatalf("executeSearch allocated %d MiB, want under 32 MiB", allocated>>20)
+	}
+}
+
+func TestExecuteSearchPlainRespectsFields(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeViewsSearchResponse(w, 1, []testLogMessage{{
+			ID: "id-1", Timestamp: "2024-01-01T00:00:00.000Z", Source: "svc-a", Message: "hello", Index: "idx",
+			Extra: map[string]any{"level": "ERROR", "facility": "kern"},
+		}})
+	}))
+	defer server.Close()
+	client := graylog.NewClient(server.URL, "token", "token", false, 2*time.Second)
+
+	search := func(fields string) map[string]any {
+		t.Helper()
+		result, err := executeSearch(context.Background(), client, graylog.SearchParams{Query: "*", Limit: 10, Fields: fields}, false, false, 50000)
+		if err != nil {
+			t.Fatalf("executeSearch returned error: %v", err)
+		}
+		messages := decodeToolResultJSON(t, result)["messages"].([]any)
+		if len(messages) != 1 {
+			t.Fatalf("expected 1 message, got %d", len(messages))
+		}
+		return messages[0].(map[string]any)["message"].(map[string]any)
+	}
+
+	msg := search("level, timestamp")
+	want := map[string]any{"_id": "id-1", "timestamp": "2024-01-01T00:00:00.000Z", "source": "svc-a", "message": "hello", "level": "ERROR"}
+	if !reflect.DeepEqual(msg, want) {
+		t.Fatalf("with fields: message = %v, want %v", msg, want)
+	}
+
+	msg = search("")
+	want["facility"] = "kern"
+	if !reflect.DeepEqual(msg, want) {
+		t.Fatalf("without fields: message = %v, want %v", msg, want)
 	}
 }

@@ -152,10 +152,12 @@ func executeSearch(ctx context.Context, client *graylog.Client, params graylog.S
 	originalOffset := params.Offset
 	pinTimeRange(&params, time.Now())
 
-	var fieldList []string
+	// Built once per call: the field list can be long and applies to every message.
+	var fieldSet map[string]bool
 	if params.Fields != "" {
+		fieldSet = make(map[string]bool)
 		for _, f := range strings.Split(params.Fields, ",") {
-			fieldList = append(fieldList, strings.TrimSpace(f))
+			fieldSet[strings.TrimSpace(f)] = true
 		}
 	}
 
@@ -207,7 +209,7 @@ func executeSearch(ctx context.Context, client *graylog.Client, params graylog.S
 		if err != nil {
 			return searchFailure(err, groupedSizeHint), nil
 		}
-		// Always hash by all fields — fieldList is for output filtering only.
+		// Always hash by all fields — fieldSet is for output filtering only.
 		dedupResults := dedup.Deduplicate(resp.Messages, nil)
 
 		// Groups keep first-occurrence order, so a larger batch only appends groups.
@@ -237,8 +239,8 @@ func executeSearch(ctx context.Context, client *graylog.Client, params graylog.S
 		dedup.CapMessageIDs(dedupResults, 5)
 
 		page, hasMore := pageGroups(dedupResults, originalOffset, requestedLimit, canFetchMore)
-		if len(fieldList) > 0 {
-			filterDedupResultFields(page, fieldList)
+		if len(fieldSet) > 0 {
+			filterDedupResultFields(page, fieldSet)
 		}
 
 		result := map[string]any{
@@ -266,7 +268,7 @@ func executeSearch(ctx context.Context, client *graylog.Client, params graylog.S
 	messages := make([]map[string]any, len(resp.Messages))
 	for i, wrapper := range resp.Messages {
 		messages[i] = map[string]any{
-			"message": wrapper.Message.ToFilteredMap(fieldList),
+			"message": wrapper.Message.ToFilteredMap(fieldSet),
 			"index":   wrapper.Index,
 		}
 	}
@@ -359,19 +361,11 @@ func fitSearchResult(result map[string]any, maxSize int, isDedup bool) (*mcp.Cal
 	return fitResult(result, maxSize, adapter)
 }
 
-// filterDedupResultFields removes Extra fields not in fieldList from each DedupResult.
+// filterDedupResultFields removes Extra fields not in fieldSet from each DedupResult.
 // Known struct fields (timestamp, source, message) are always kept; _id is omitted by MarshalJSON.
-func filterDedupResultFields(results []dedup.DedupResult, fieldList []string) {
-	fieldSet := make(map[string]bool, len(fieldList))
-	for _, f := range fieldList {
-		fieldSet[f] = true
-	}
+func filterDedupResultFields(results []dedup.DedupResult, fieldSet map[string]bool) {
 	for i := range results {
-		for k := range results[i].Message.Extra {
-			if !fieldSet[k] {
-				delete(results[i].Message.Extra, k)
-			}
-		}
+		filterMessageExtraFields(results[i].Message.Extra, fieldSet)
 	}
 }
 

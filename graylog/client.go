@@ -70,6 +70,9 @@ func NewSSRFSafeClient(tlsSkipVerify bool, timeout time.Duration, ipBlocker func
 	transport := t.Clone()
 	transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: tlsSkipVerify} //nolint:gosec
 
+	// No proxy: a proxy would connect to the target itself, bypassing the
+	// checked dialer. Every hop, redirects included, dials through it.
+	transport.Proxy = nil
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	transport.DialContext = ssrfSafeDialContext(dialer, ipBlocker)
 
@@ -406,9 +409,10 @@ func (c *Client) Aggregate(ctx context.Context, req ScriptingAggregateRequest) (
 
 func (c *Client) GetMessage(ctx context.Context, index, messageID string) (*MessageWrapper, error) {
 	// url.PathEscape keeps "." and "..", and url.JoinPath resolves them, so such
-	// a segment would move the request outside /api/messages.
+	// a segment would move the request outside /api/messages. "/", "\" and "%"
+	// are escaped, but a proxy or Graylog may decode them back into a path.
 	for _, seg := range []string{index, messageID} {
-		if seg == "" || seg == "." || seg == ".." {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, `/\%`) {
 			return nil, fmt.Errorf("invalid index or message ID %q", seg)
 		}
 	}

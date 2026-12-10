@@ -96,6 +96,12 @@ func TestIsPrivateOrSpecialIP(t *testing.T) {
 		{"198.18.0.1", true},
 		{"240.0.0.1", true},
 		{"255.255.255.255", true},
+		// 6to4: judged by the embedded IPv4 address, like NAT64.
+		{"2002:a9fe:a9fe::1", true}, // 169.254.169.254
+		{"2002:0a00:0001::1", true}, // 10.0.0.1
+		{"2002:0808:0808::1", false},
+		// Teredo: the embedded IPv4 server and client are not the target, block it all.
+		{"2001:0:4136:e378::1", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.ip, func(t *testing.T) {

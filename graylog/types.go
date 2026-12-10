@@ -95,10 +95,10 @@ func (m Message) MarshalJSON() ([]byte, error) {
 	return json.Marshal(result)
 }
 
-// ToFilteredMap returns a map with only the requested fields.
-// If fields is empty, all fields are returned.
+// ToFilteredMap returns a map with only the fields in the set.
+// If the set is empty, all fields are returned.
 // Core fields (_id, timestamp, source, message) are always included regardless of the filter.
-func (m Message) ToFilteredMap(fields []string) map[string]any {
+func (m Message) ToFilteredMap(fields map[string]bool) map[string]any {
 	result := map[string]any{
 		"_id":       m.ID,
 		"timestamp": m.Timestamp,
@@ -111,12 +111,8 @@ func (m Message) ToFilteredMap(fields []string) map[string]any {
 		return result
 	}
 
-	fieldSet := make(map[string]bool, len(fields))
-	for _, f := range fields {
-		fieldSet[f] = true
-	}
 	for k, v := range m.Extra {
-		if fieldSet[k] {
+		if fields[k] {
 			result[k] = v
 		}
 	}

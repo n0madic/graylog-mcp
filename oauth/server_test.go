@@ -708,7 +708,7 @@ func TestSignInPageEscapesClientName(t *testing.T) {
 }
 
 // The longest redirect URI and state the server accepts still fit in the
-// client ID, the sign-in form and the code.
+// client ID, the sign-in form, the code and the tokens.
 func TestLongestRedirectURIAndState(t *testing.T) {
 	e := newTestEnv(t, nil)
 	redirectURI := "https://claude.ai/" + strings.Repeat("a&<", (maxRedirectURILength-len("https://claude.ai/"))/3)
@@ -724,7 +724,12 @@ func TestLongestRedirectURIAndState(t *testing.T) {
 	status, out := e.token(t, url.Values{"grant_type": {"authorization_code"}, "code": {loc.Query().Get("code")},
 		"client_id": {clientID}, "redirect_uri": {redirectURI}, "code_verifier": {testVerifier}})
 	if status != http.StatusOK {
-		t.Errorf("code exchange: %d %v", status, out)
+		t.Fatalf("code exchange: %d %v", status, out)
+	}
+	// The tokens carry the redirect URI too.
+	status, out = e.token(t, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {out["refresh_token"].(string)}, "client_id": {clientID}})
+	if status != http.StatusOK {
+		t.Errorf("refresh: %d %v", status, out)
 	}
 }
 
@@ -759,13 +764,25 @@ func TestAuthorizeDefaultsToOnlyRedirectURI(t *testing.T) {
 
 // A redirect host removed from RedirectHosts stops working at once: client IDs
 // registered before never expire and carry their redirect URIs, so the
-// authorization request and the sign-in check them against the current list.
+// authorization request and the sign-in check them against the current list,
+// and so do the token endpoint and VerifyAccessToken for sign-ins made before.
 func TestRedirectHostNoLongerAllowed(t *testing.T) {
 	e := newTestEnv(t, nil)
 	const removed = "https://claude.com/api/mcp/auth_callback"
 	clientID := e.register(t, removed)
 	_, page := e.authorize(t, authorizeParams(clientID, removed))
 	request := formRequest(t, page)
+
+	// Before the removal: a full sign-in, and a code not exchanged yet.
+	exchange := func(code string) (int, map[string]any) {
+		return e.token(t, url.Values{"grant_type": {"authorization_code"}, "code": {code},
+			"client_id": {clientID}, "redirect_uri": {removed}, "code_verifier": {testVerifier}})
+	}
+	status, tok := exchange(e.signIn(t, clientID, removed, testGoodToken).Query().Get("code"))
+	if status != http.StatusOK {
+		t.Fatalf("code exchange before the removal: %d %v", status, tok)
+	}
+	pendingCode := e.signIn(t, clientID, removed, testGoodToken).Query().Get("code")
 
 	e.srv.cfg.RedirectHosts = []string{"claude.ai"}
 	resp, page := e.authorize(t, authorizeParams(clientID, removed))
@@ -775,6 +792,46 @@ func TestRedirectHostNoLongerAllowed(t *testing.T) {
 	resp, page = e.postForm(t, AuthorizePath, url.Values{"request": {request}, "graylog_token": {testGoodToken}, "action": {"allow"}})
 	if resp.StatusCode != http.StatusBadRequest || resp.Header.Get("Refresh") != "" || !strings.Contains(page, "no longer allows") {
 		t.Errorf("sign-in with an earlier form: %d, Refresh %q; want 400 on the server's page\n%s", resp.StatusCode, resp.Header.Get("Refresh"), page)
+	}
+
+	if status, out := exchange(pendingCode); status != http.StatusBadRequest || out["error"] != "invalid_grant" {
+		t.Errorf("code exchange after the removal: %d %v, want invalid_grant", status, out)
+	}
+	status, out := e.token(t, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tok["refresh_token"].(string)}, "client_id": {clientID}})
+	if status != http.StatusBadRequest || out["error"] != "invalid_grant" {
+		t.Errorf("refresh after the removal: %d %v, want invalid_grant", status, out)
+	}
+	if _, err := e.srv.VerifyAccessToken(tok["access_token"].(string)); err == nil {
+		t.Error("an access token for a removed redirect host was accepted")
+	}
+	if !strings.Contains(e.log.String(), "oauth: tokens refused: the redirect URI is no longer allowed") {
+		t.Errorf("no log line for the refused tokens: %q", e.log.String())
+	}
+}
+
+// Grants sealed before they carried their redirect URI cannot be checked
+// against the current redirect hosts: they are refused, and the user signs in
+// again once.
+func TestGrantWithoutRedirectURIRefused(t *testing.T) {
+	e := newTestEnv(t, nil)
+	clientID := e.register(t, testRedirectURI)
+	legacy := Grant{GraylogToken: testGoodToken, Username: "jdoe", ClientName: "Claude", AuthTime: e.srv.now().Unix()}
+
+	refresh, err := e.srv.sealer.Seal(purposeRefresh, refreshGrant{Grant: legacy, Client: clientHash(clientID)}, e.srv.now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, out := e.token(t, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}, "client_id": {clientID}})
+	if status != http.StatusBadRequest || out["error"] != "invalid_grant" {
+		t.Errorf("refresh of a grant without a redirect URI: %d %v, want invalid_grant", status, out)
+	}
+
+	access, err := e.srv.sealer.Seal(purposeAccess, legacy, e.srv.now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.srv.VerifyAccessToken(access); err == nil {
+		t.Error("an access token without a redirect URI was accepted")
 	}
 }
 

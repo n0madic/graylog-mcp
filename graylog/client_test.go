@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -151,6 +152,12 @@ func TestGetMessageRejectsDotSegments(t *testing.T) {
 		{".", "users"},
 		{"graylog_0", ".."},
 		{"graylog_0", "."},
+		// A proxy or Graylog may decode %2F, %5C or %2e, which would move the
+		// request outside /api/messages again.
+		{"a/../../system", "users"},
+		{"graylog_0", "a/../../system"},
+		{"a\\b", "users"},
+		{"graylog_0", "%2e%2e"},
 	} {
 		if _, err := c.GetMessage(context.Background(), tc.index, tc.id); err == nil {
 			t.Errorf("GetMessage(%q, %q): expected error", tc.index, tc.id)
@@ -245,5 +252,19 @@ func TestCurrentUser(t *testing.T) {
 				t.Errorf("user = %q, want %q", user, tt.wantUser)
 			}
 		})
+	}
+}
+
+// Regression: the SSRF-safe transport kept ProxyFromEnvironment, so with
+// HTTP(S)_PROXY set it dialed the proxy, never the checked target, and the
+// proxy fetched the caller's X-Graylog-URL, private addresses included.
+func TestSSRFSafeClientIgnoresProxy(t *testing.T) {
+	c := NewSSRFSafeClient(false, time.Second, func(net.IP) bool { return false })
+	transport, ok := c.httpClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("unexpected transport type %T", c.httpClient.Transport)
+	}
+	if transport.Proxy != nil {
+		t.Fatal("SSRF-safe transport must not use a proxy: every connection must go through the checked dialer")
 	}
 }

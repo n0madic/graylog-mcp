@@ -262,11 +262,13 @@ func buildScriptingTimeRange(from, to string, rangeSeconds int) (graylog.Scripti
 func tabularToRows(schema []graylog.ScriptingSchemaEntry, dataRows [][]any) []map[string]any {
 	rows := make([]map[string]any, 0, len(dataRows))
 	for _, dataRow := range dataRows {
-		row := make(map[string]any, len(schema))
-		for j, entry := range schema {
-			if j < len(dataRow) {
-				row[entry.Name] = dataRow[j]
-			}
+		// Size and work are bounded by the row's values: the schema length is
+		// Graylog's to choose, and a long schema with many short rows would
+		// otherwise cost rows x schema.
+		n := min(len(schema), len(dataRow))
+		row := make(map[string]any, n)
+		for j := range n {
+			row[schema[j].Name] = dataRow[j]
 		}
 		rows = append(rows, row)
 	}

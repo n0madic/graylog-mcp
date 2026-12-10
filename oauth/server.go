@@ -65,14 +65,20 @@ type Config struct {
 	Log io.Writer
 }
 
-// Grant is a sign-in: whose Graylog token, from which client. Access and
-// refresh tokens carry it sealed.
+// Grant is a sign-in: whose Graylog token, from which client. Codes, access
+// and refresh tokens carry it sealed.
 type Grant struct {
 	GraylogToken string `json:"t"`
 	Username     string `json:"u"`
 	ClientName   string `json:"n"`
+	// RedirectURI is the redirect URI the sign-in was made for. A grant whose
+	// URI the server no longer allows gets no tokens and passes no
+	// VerifyAccessToken; a grant without one, sealed before grants carried
+	// it, is refused alike.
+	RedirectURI string `json:"r"`
 	// Identity is who Cloudflare Access said signed in, when the sign-in page
-	// is behind Access (see WithIdentity).
+	// is behind Access (see WithIdentity). The Access session does not bound
+	// the sign-in: RefreshTTL does.
 	Identity string `json:"i,omitempty"`
 	// AuthTime is when the user signed in, in Unix seconds.
 	AuthTime int64 `json:"at"`
@@ -93,11 +99,11 @@ type authRequest struct {
 	CodeChallenge string `json:"p"`
 }
 
-// authCode is what an authorization code carries.
+// authCode is what an authorization code carries. The redirect URI of the
+// authorization request is Grant.RedirectURI.
 type authCode struct {
 	Grant         Grant  `json:"g"`
 	Client        string `json:"c"`
-	RedirectURI   string `json:"r"`
 	CodeChallenge string `json:"p"`
 }
 
@@ -185,11 +191,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // VerifyAccessToken returns the sign-in an access token carries, or
-// ErrInvalidToken for anything but a current access token of this server.
+// ErrInvalidToken for anything but a current access token of this server and
+// for a sign-in whose redirect URI the server no longer allows.
 func (s *Server) VerifyAccessToken(token string) (Grant, error) {
 	var g Grant
 	if err := s.sealer.Open(purposeAccess, token, &g); err != nil {
 		return Grant{}, err
+	}
+	if !s.allowedRedirect(g.RedirectURI) {
+		return Grant{}, ErrInvalidToken
 	}
 	return g, nil
 }
@@ -427,13 +437,13 @@ func (s *Server) serveSignIn(w http.ResponseWriter, r *http.Request) {
 		GraylogToken: token,
 		Username:     username,
 		ClientName:   req.ClientName,
+		RedirectURI:  req.RedirectURI,
 		Identity:     identityFrom(r.Context()),
 		AuthTime:     s.now().Unix(),
 	}
 	code, err := s.sealer.Seal(purposeCode, authCode{
 		Grant:         grant,
 		Client:        req.Client,
-		RedirectURI:   req.RedirectURI,
 		CodeChallenge: req.CodeChallenge,
 	}, s.now().Add(codeTTL))
 	if err != nil {
@@ -546,7 +556,7 @@ func (s *Server) serveToken(w http.ResponseWriter, r *http.Request) {
 			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "the authorization code is invalid or expired")
 		case code.Client != clientHash(clientID):
 			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "the authorization code was issued to another client")
-		case form.Has("redirect_uri") && form.Get("redirect_uri") != code.RedirectURI:
+		case form.Has("redirect_uri") && form.Get("redirect_uri") != code.Grant.RedirectURI:
 			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "redirect_uri does not match the authorization request")
 		case !verifyPKCE(form.Get("code_verifier"), code.CodeChallenge):
 			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "code_verifier does not match the code challenge")
@@ -581,12 +591,18 @@ func (s *Server) serveToken(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// issueTokens answers with a new access token and refresh token for g. The
-// sign-in ends RefreshTTL after g.AuthTime, and neither token outlives it.
-// Sealed expiries have whole seconds: the access token's is rounded up, never
-// past the end, and expires_in rounded down, so the token lasts at least as
-// long as the client is told.
+// issueTokens answers with a new access token and refresh token for g. It
+// serves both grants, so a redirect URI the server no longer allows ends the
+// sign-in here. The sign-in ends RefreshTTL after g.AuthTime, and neither
+// token outlives it. Sealed expiries have whole seconds: the access token's is
+// rounded up, never past the end, and expires_in rounded down, so the token
+// lasts at least as long as the client is told.
 func (s *Server) issueTokens(w http.ResponseWriter, g Grant, client string) {
+	if !s.allowedRedirect(g.RedirectURI) {
+		fmt.Fprintf(s.log, "oauth: tokens refused: the redirect URI is no longer allowed graylog_user=%q client=%q redirect_uri=%q\n", g.Username, g.ClientName, g.RedirectURI)
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "the server no longer allows this client's redirect URI: sign in again")
+		return
+	}
 	now := s.now()
 	end := time.Unix(g.AuthTime, 0).Add(s.cfg.RefreshTTL).Truncate(time.Second)
 	accessExp := now.Add(s.cfg.AccessTTL)

@@ -36,9 +36,12 @@ var (
 		"198.18.0.0/15",  // benchmarking
 		"240.0.0.0/4",    // reserved, including broadcast
 		"64:ff9b:1::/48", // local-use NAT64: IPv4 embedding varies, so block it all
+		"2001::/32",      // Teredo: relays reach the embedded client address, block it all
 	)
 	// nat64Net is the well-known NAT64 prefix; the IPv4 target is in the last 4 bytes.
 	nat64Net = mustParseCIDRs("64:ff9b::/96")[0]
+	// sixToFourNet is the 6to4 prefix; the IPv4 target is in bytes 2-5.
+	sixToFourNet = mustParseCIDRs("2002::/16")[0]
 )
 
 func mustParseCIDRs(cidrs ...string) []*net.IPNet {
@@ -338,6 +341,10 @@ func isPrivateOrSpecialIP(ip net.IP) bool {
 	if nat64Net.Contains(ip) {
 		// Judge a NAT64 address by the IPv4 address it is translated to.
 		return isPrivateOrSpecialIP(ip.To16()[12:16])
+	}
+	if sixToFourNet.Contains(ip) {
+		// A 6to4 relay delivers to the embedded IPv4 address.
+		return isPrivateOrSpecialIP(ip.To16()[2:6])
 	}
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() ||
 		ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {

@@ -12,7 +12,8 @@ import (
 
 const (
 	// maxRedirectURILength bounds a redirect URI: it travels inside a sealed
-	// client ID, the sign-in form and the code, which must fit maxSealedSize.
+	// client ID, the sign-in form, the code and the tokens, which must fit
+	// maxSealedSize.
 	// Clients use short ones, such as https://claude.ai/api/mcp/auth_callback.
 	maxRedirectURILength = 512
 	// maxClientNameRunes bounds the client name shown on the sign-in page and

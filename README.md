@@ -71,7 +71,7 @@ The server is configured via environment variables or CLI flags. CLI flags take 
 | `GRAYLOG_MCP_PUBLIC_URL` | `--public-url` | With the OAuth key | - | Origin clients reach the server at, e.g. `https://graylog-mcp.example.com` (`http` only for localhost) |
 | `GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS` | `--oauth-redirect-hosts` | No | `claude.ai,claude.com` | https hosts OAuth clients may redirect to; `http` redirects to `localhost`, `127.0.0.1` and `[::1]` are always allowed |
 | `GRAYLOG_MCP_OAUTH_ACCESS_TTL` | `--oauth-access-ttl` | No | `1h` | Lifetime of an OAuth access token |
-| `GRAYLOG_MCP_OAUTH_REFRESH_TTL` | `--oauth-refresh-ttl` | No | `720h` | Lifetime of an OAuth sign-in, counted from it; refreshing does not extend it |
+| `GRAYLOG_MCP_OAUTH_REFRESH_TTL` | `--oauth-refresh-ttl` | No | `720h` | Lifetime of an OAuth sign-in, counted from it; refreshing does not extend it. Behind Cloudflare Access too: the Access session does not shorten it |
 | `GRAYLOG_MCP_ALLOWED_HOSTS` | `--allowed-hosts` | No | - | Comma-separated `Host` header values (`host` or `host:port`) the MCP endpoint accepts besides loopback ones; when set, any other `Host` gets 403 (http transport only; see [http](#http-streamable-http)) |
 
 As with `GRAYLOG_PASSWORD` and `GRAYLOG_TOKEN`, pass `GRAYLOG_MCP_AUTH_TOKENS` and `GRAYLOG_MCP_OAUTH_KEY` as environment variables: their flags show in process listings.
@@ -104,7 +104,9 @@ The Graylog target is chosen in one of two modes:
 | Mode | Server config | `X-Graylog-URL` header | Private/internal Graylog addresses |
 |---|---|---|---|
 | **Pinned** (recommended for shared deployments) | `GRAYLOG_URL` set | Rejected with HTTP 400 | Allowed — the URL is trusted operator config |
-| **Multi-target** | `GRAYLOG_URL` unset | Required on every request | Blocked (SSRF protection: loopback, RFC 1918, link-local, CGNAT, NAT64 to such addresses, etc. are refused, including via DNS rebinding) |
+| **Multi-target** | `GRAYLOG_URL` unset | Required on every request | Blocked (SSRF protection: loopback, RFC 1918, link-local, CGNAT, NAT64 and 6to4 to such addresses, Teredo, etc. are refused, including via DNS rebinding) |
+
+In multi-target mode the server connects to the `X-Graylog-URL` target itself and ignores `HTTP_PROXY`/`HTTPS_PROXY`: a proxy would connect to the target in its place, past the address check.
 
 ### Shared deployment for a team
 
@@ -193,7 +195,7 @@ When `GRAYLOG_MCP_OAUTH_KEY` is set (http transport only; requires `GRAYLOG_URL`
 - The server is also an OAuth 2.1 authorization server for the resource `<PUBLIC_URL>/mcp`:
   - `/.well-known/oauth-protected-resource/mcp` and `/.well-known/oauth-protected-resource`: protected resource metadata (RFC 9728).
   - `/.well-known/oauth-authorization-server`: server metadata (RFC 8414).
-  - `/oauth/register`: dynamic client registration (RFC 7591). Every client is public (no secret). Redirect URIs, at most 512 characters, must be `https` on `GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS` or `http` on `localhost`, `127.0.0.1` or `[::1]` (any port, as Claude Code and Codex use). The authorization request and the sign-in check them against the current settings too: removing a host from `GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS` stops clients registered with it at once. Registration and the token endpoint answer browser-based clients from any origin (CORS).
+  - `/oauth/register`: dynamic client registration (RFC 7591). Every client is public (no secret). Redirect URIs, at most 512 characters, must be `https` on `GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS` or `http` on `localhost`, `127.0.0.1` or `[::1]` (any port, as Claude Code and Codex use). The authorization request, the sign-in, the token endpoint and `/mcp` check them against the current settings too: removing a host from `GRAYLOG_MCP_OAUTH_REDIRECT_HOSTS` stops clients registered with it at once, sign-ins already made included (their refresh gets `invalid_grant` and their access tokens HTTP 401). Tokens issued before the server kept the redirect URI with each sign-in are refused the same way: after that upgrade every user connects again once. Registration and the token endpoint answer browser-based clients from any origin (CORS).
   - `/oauth/authorize`: the sign-in page. PKCE with `S256` is required, and the return to the client carries `iss` (RFC 9207). After the form the browser goes back to the client through a page that loads the redirect URI (the `Refresh` header, and a link), not through a redirect: browsers apply the sign-in page's Content Security Policy `form-action` to every redirect that follows the form, the client's own included.
   - `/oauth/token`: authorization code and refresh token grants.
 - The sign-in page accepts only a Graylog access token, never a password; the server checks it with Graylog (`GET /api/system/sessions`), which names the user the token belongs to.
@@ -203,7 +205,7 @@ When `GRAYLOG_MCP_OAUTH_KEY` is set (http transport only; requires `GRAYLOG_URL`
   - Without either, HTTP 401 with `WWW-Authenticate: Bearer resource_metadata="<PUBLIC_URL>/.well-known/oauth-protected-resource/mcp"`, which starts the client's sign-in.
   - Other paths get 404.
 - Server credentials (`GRAYLOG_TOKEN`, `GRAYLOG_USERNAME`/`GRAYLOG_PASSWORD`) are ignored with a warning: a service account would answer the requests that must start the sign-in.
-- Access tokens last `GRAYLOG_MCP_OAUTH_ACCESS_TTL`. Each refresh issues a new refresh token (the old one stays valid, see below), and a sign-in ends `GRAYLOG_MCP_OAUTH_REFRESH_TTL` after it happened, however often it is refreshed. Each refresh checks the Graylog token again: when Graylog rejects it, the client is asked to connect again; when Graylog is unreachable, the refresh gets HTTP 503 and the sign-in stays.
+- Access tokens last `GRAYLOG_MCP_OAUTH_ACCESS_TTL`. Each refresh issues a new refresh token (the old one stays valid, see below), and a sign-in ends `GRAYLOG_MCP_OAUTH_REFRESH_TTL` after it happened, however often it is refreshed, also behind Cloudflare Access (see [With Cloudflare Access](#with-cloudflare-access)). Each refresh checks the Graylog token again: when Graylog rejects it, the client is asked to connect again; when Graylog is unreachable, the refresh gets HTTP 503 and the sign-in stays.
 - When Graylog rejects the token during a tool call (it was revoked), the tool error says to connect again. Tool errors cannot start a sign-in, so the client asks for it at its next refresh, within `GRAYLOG_MCP_OAUTH_ACCESS_TTL`.
 - The server writes a line per sign-in, with where the request came from, and per tool call to stderr. The identity is the Graylog user; the client name, which whoever registered the client chose, has a field of its own:
 
@@ -253,7 +255,7 @@ What the stateless design means:
 Set the Access variables too to put the server behind Cloudflare Access and still give each user their own Graylog permissions:
 
 - `/mcp` requires a valid Access token, then the OAuth access token. Claude passes Access with an Access service token: a *Service Auth* policy for that token, and the token in a request header of the connector (Access can read a service token from one header, `read_service_tokens_from_header`, configured through the API).
-- `/oauth/authorize` requires a valid Access token too: users reach the sign-in page through your identity provider (an *Allow* policy). The Access identity is kept with the sign-in and written to the audit log as `identity="<email> as <graylog user>"`, which tells apart people who share a Graylog account. The Access identity of each `/mcp` request, usually the service token, gets a field of its own, `access=`:
+- `/oauth/authorize` requires a valid Access token too: users reach the sign-in page through your identity provider (an *Allow* policy). Access is checked when the user signs in, not for the life of the sign-in: the sign-in lasts `GRAYLOG_MCP_OAUTH_REFRESH_TTL` (30 days by default) whatever the session duration of the Access application, so users do not connect again each time their Access session ends. Someone removed from the *Allow* policy keeps a sign-in made before until then; to cut them off at once, revoke their Graylog token (tool calls fail at once, and the next refresh ends the sign-in), or shorten `GRAYLOG_MCP_OAUTH_REFRESH_TTL` for everyone. The Access identity is kept with the sign-in and written to the audit log as `identity="<email> as <graylog user>"`, which tells apart people who share a Graylog account. The Access identity of each `/mcp` request, usually the service token, gets a field of its own, `access=`:
 
   ```
   tool call: identity="jane@example.com as jdoe" client="Claude" access="service-token:<client ID>" graylog="oauth" tool="search_logs" arguments={"query":"level:ERROR"}
